@@ -82,13 +82,23 @@ try {
     }
 
     Invoke-WebRequest -Uri "$DownloadBase/$Asset" -OutFile $ArchivePath -UseBasicParsing
-    $ActualSha = (Get-FileHash -Path $ArchivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $Sha256 = [System.Security.Cryptography.SHA256]::Create()
+    $ArchiveStream = [System.IO.File]::OpenRead($ArchivePath)
+    try {
+        $HashBytes = $Sha256.ComputeHash($ArchiveStream)
+    } finally {
+        $ArchiveStream.Dispose()
+        $Sha256.Dispose()
+    }
+    $ActualSha = ([System.BitConverter]::ToString($HashBytes) -replace '-', '').ToLowerInvariant()
     if ($ActualSha -ne $ExpectedSha) {
         throw "SHA-256 checksum mismatch for $Asset (expected $ExpectedSha, got $ActualSha)"
     }
 
     $ExtractDir = Join-Path $TempDir 'extract'
-    Expand-Archive -Path $ArchivePath -DestinationPath $ExtractDir -Force
+    New-Item -ItemType Directory -Path $ExtractDir -Force | Out-Null
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [System.IO.Compression.ZipFile]::ExtractToDirectory($ArchivePath, $ExtractDir)
     $ExtractedExe = Join-Path $ExtractDir 'goodfetch.exe'
     if (-not (Test-Path -LiteralPath $ExtractedExe -PathType Leaf)) {
         throw "Release archive did not contain flat 'goodfetch.exe' at archive root"

@@ -296,6 +296,7 @@ test('install.ps1 passes PowerShell 5.1 syntax, SHA-256 verification, and writes
     },
   );
   assert.notEqual(badRes.status, 0);
+  assert.match(badRes.stderr, /SHA-256 checksum mismatch/);
   assert.equal(fs.existsSync(path.join(badInstallDir, 'goodfetch.exe')), false);
 
   // 4. Valid SHA-256 installs binary and writes BOM-free UTF-8 install.json & telemetry.json
