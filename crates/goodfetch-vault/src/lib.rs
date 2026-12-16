@@ -8,6 +8,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -18,7 +19,7 @@ use goodfetch_core::{ConfigPaths, CredentialStoreMode};
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 pub use key_store::{
     AgeCredentials, AgeMasterKeyStore, FileMasterKeyStore, KEYCHAIN_ACCOUNT, KEYCHAIN_SERVICE,
@@ -88,21 +89,10 @@ pub enum VaultError {
 }
 
 /// Configuration for opening a [`Vault`].
+#[derive(Debug, Default)]
 pub struct VaultOpenOptions {
     pub mode: CredentialStoreMode,
     pub age_credentials: Option<AgeCredentials>,
-    /// Optional test seam overriding OS keychain discovery. Production callers leave this `None`.
-    pub os_keyring_override: Option<Result<Arc<keyring_core::CredentialStore>, VaultError>>,
-}
-
-impl Default for VaultOpenOptions {
-    fn default() -> Self {
-        Self {
-            mode: CredentialStoreMode::Auto,
-            age_credentials: None,
-            os_keyring_override: None,
-        }
-    }
 }
 
 impl VaultOpenOptions {
@@ -135,17 +125,27 @@ struct VaultEnvelope {
 }
 
 #[derive(Default, Serialize, Deserialize)]
+#[serde(transparent)]
+struct ZeroizedString(String);
+
+impl Drop for ZeroizedString {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
 struct VaultPlaintext {
     #[serde(default)]
-    tokens: BTreeMap<String, String>,
+    tokens: BTreeMap<String, ZeroizedString>,
     #[serde(default)]
-    secrets: BTreeMap<String, String>,
+    secrets: BTreeMap<String, ZeroizedString>,
     #[serde(default)]
-    pairing: BTreeMap<String, String>,
+    pairing: BTreeMap<String, ZeroizedString>,
 }
 
 impl VaultPlaintext {
-    fn map(&self, ns: Namespace) -> &BTreeMap<String, String> {
+    fn map(&self, ns: Namespace) -> &BTreeMap<String, ZeroizedString> {
         match ns {
             Namespace::Tokens => &self.tokens,
             Namespace::Secrets => &self.secrets,
@@ -153,11 +153,90 @@ impl VaultPlaintext {
         }
     }
 
-    fn map_mut(&mut self, ns: Namespace) -> &mut BTreeMap<String, String> {
+    fn map_mut(&mut self, ns: Namespace) -> &mut BTreeMap<String, ZeroizedString> {
         match ns {
             Namespace::Tokens => &mut self.tokens,
             Namespace::Secrets => &mut self.secrets,
             Namespace::Pairing => &mut self.pairing,
+        }
+    }
+}
+
+/// Master-key store used in `Auto` mode when `age` credentials are configured: prefers the OS
+/// keychain and falls back to `AgeMasterKeyStore` if any keychain call fails with `NoSecureStore`
+/// (such as locked macOS login keychains or non-interactive Windows Credential Manager sessions).
+struct AutoFallbackMasterKeyStore {
+    primary: KeyringMasterKeyStore,
+    fallback: AgeMasterKeyStore,
+    fell_back: AtomicBool,
+}
+
+impl AutoFallbackMasterKeyStore {
+    fn new(primary: KeyringMasterKeyStore, fallback: AgeMasterKeyStore) -> Self {
+        Self {
+            primary,
+            fallback,
+            fell_back: AtomicBool::new(false),
+        }
+    }
+}
+
+impl MasterKeyStore for AutoFallbackMasterKeyStore {
+    fn store_kind(&self) -> KeyStoreKind {
+        if self.fell_back.load(Ordering::Acquire) {
+            self.fallback.store_kind()
+        } else {
+            self.primary.store_kind()
+        }
+    }
+
+    fn load_master_key(&self) -> Result<Option<MasterKey>, VaultError> {
+        if self.fell_back.load(Ordering::Acquire) {
+            return self.fallback.load_master_key();
+        }
+        match self.primary.load_master_key() {
+            Ok(Some(key)) => Ok(Some(key)),
+            Ok(None) => {
+                // If an age-wrapped master key already exists while the keychain is empty, use it.
+                if let Some(age_key) = self.fallback.load_master_key()? {
+                    self.fell_back.store(true, Ordering::Release);
+                    return Ok(Some(age_key));
+                }
+                Ok(None)
+            }
+            Err(VaultError::NoSecureStore(_)) => {
+                self.fell_back.store(true, Ordering::Release);
+                self.fallback.load_master_key()
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn save_master_key(&self, key: &MasterKey) -> Result<(), VaultError> {
+        if self.fell_back.load(Ordering::Acquire) {
+            return self.fallback.save_master_key(key);
+        }
+        match self.primary.save_master_key(key) {
+            Ok(()) => Ok(()),
+            Err(VaultError::NoSecureStore(_)) => {
+                self.fell_back.store(true, Ordering::Release);
+                self.fallback.save_master_key(key)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn delete_master_key(&self) -> Result<(), VaultError> {
+        if self.fell_back.load(Ordering::Acquire) {
+            return self.fallback.delete_master_key();
+        }
+        match self.primary.delete_master_key() {
+            Ok(()) => Ok(()),
+            Err(VaultError::NoSecureStore(_)) => {
+                self.fell_back.store(true, Ordering::Release);
+                self.fallback.delete_master_key()
+            }
+            Err(err) => Err(err),
         }
     }
 }
@@ -191,31 +270,51 @@ impl Vault {
         options: VaultOpenOptions,
         warning_sink: &mut W,
     ) -> Result<Self, VaultError> {
+        Self::open_with_keyring_loader(paths, options, warning_sink, KeyringMasterKeyStore::open_os)
+    }
+
+    pub(crate) fn open_with_keyring_loader<W: Write, F>(
+        paths: &ConfigPaths,
+        options: VaultOpenOptions,
+        warning_sink: &mut W,
+        load_keyring: F,
+    ) -> Result<Self, VaultError>
+    where
+        F: FnOnce() -> Result<KeyringMasterKeyStore, VaultError>,
+    {
         let age_creds = VaultOpenOptions::resolve_age_credentials(options.age_credentials);
         let store: Arc<dyn MasterKeyStore> = match options.mode {
-            CredentialStoreMode::Auto => {
-                let keyring_res = match options.os_keyring_override {
-                    Some(overridden) => overridden.map(KeyringMasterKeyStore::with_store),
-                    None => KeyringMasterKeyStore::open_os(),
-                };
-                match keyring_res {
-                    Ok(ks) => Arc::new(ks),
-                    Err(keyring_err) => {
+            CredentialStoreMode::Auto => match load_keyring() {
+                Ok(ks) => match ks.load_master_key() {
+                    Ok(_) => {
+                        if let Some(creds) = age_creds {
+                            Arc::new(AutoFallbackMasterKeyStore::new(
+                                ks,
+                                AgeMasterKeyStore::new(paths.age_key_file(), creds),
+                            ))
+                        } else {
+                            Arc::new(ks)
+                        }
+                    }
+                    Err(VaultError::NoSecureStore(reason)) => {
                         if let Some(creds) = age_creds {
                             Arc::new(AgeMasterKeyStore::new(paths.age_key_file(), creds))
                         } else {
-                            return Err(keyring_err);
+                            return Err(VaultError::NoSecureStore(reason));
                         }
                     }
+                    Err(other) => return Err(other),
+                },
+                Err(VaultError::NoSecureStore(reason)) => {
+                    if let Some(creds) = age_creds {
+                        Arc::new(AgeMasterKeyStore::new(paths.age_key_file(), creds))
+                    } else {
+                        return Err(VaultError::NoSecureStore(reason));
+                    }
                 }
-            }
-            CredentialStoreMode::Keychain => {
-                let keyring_res = match options.os_keyring_override {
-                    Some(overridden) => overridden.map(KeyringMasterKeyStore::with_store),
-                    None => KeyringMasterKeyStore::open_os(),
-                };
-                Arc::new(keyring_res?)
-            }
+                Err(other) => return Err(other),
+            },
+            CredentialStoreMode::Keychain => Arc::new(load_keyring()?),
             CredentialStoreMode::Age => {
                 let Some(creds) = age_creds else {
                     return Err(VaultError::NoSecureStore(
@@ -264,8 +363,9 @@ impl Vault {
         }
 
         let (master_key, mut data) = self.load_or_init_for_write()?;
-        data.map_mut(ns)
-            .insert(key.to_owned(), BASE64_STANDARD.encode(value));
+        let mut encoded = ZeroizedString(String::with_capacity(value.len().div_ceil(3) * 4));
+        BASE64_STANDARD.encode_string(value, &mut encoded.0);
+        data.map_mut(ns).insert(key.to_owned(), encoded);
         self.save_encrypted(&master_key, &data)
     }
 
@@ -281,7 +381,7 @@ impl Vault {
             return Ok(None);
         };
         let decoded = BASE64_STANDARD
-            .decode(encoded)
+            .decode(&encoded.0)
             .map_err(|_| VaultError::CorruptVault("stored entry is not valid base64".to_owned()))?;
         Ok(Some(Zeroizing::new(decoded)))
     }
@@ -291,13 +391,13 @@ impl Vault {
         if key.is_empty() {
             return Err(VaultError::EmptyKey);
         }
-        if !self.vault_file.exists() {
+        let Some(raw) = self.read_vault_file_optional()? else {
             return Ok(false);
-        }
+        };
         let Some(master_key) = self.store.load_master_key()? else {
             return Err(VaultError::DecryptionFailed);
         };
-        let mut data = self.decrypt_file(&master_key)?;
+        let mut data = self.decrypt_bytes(&raw, &master_key)?;
         let existed = data.map_mut(ns).remove(key).is_some();
         if existed {
             self.save_encrypted(&master_key, &data)?;
@@ -313,22 +413,33 @@ impl Vault {
         Ok(data.map(ns).keys().cloned().collect())
     }
 
-    fn load_existing(&self) -> Result<Option<VaultPlaintext>, VaultError> {
-        if !self.vault_file.exists() {
-            return Ok(None);
+    fn read_vault_file_optional(&self) -> Result<Option<Vec<u8>>, VaultError> {
+        match fs::read(&self.vault_file) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(VaultError::Io {
+                path: self.vault_file.display().to_string(),
+                source: err,
+            }),
         }
+    }
+
+    fn load_existing(&self) -> Result<Option<VaultPlaintext>, VaultError> {
+        let Some(raw) = self.read_vault_file_optional()? else {
+            return Ok(None);
+        };
         let Some(master_key) = self.store.load_master_key()? else {
             return Err(VaultError::DecryptionFailed);
         };
-        Ok(Some(self.decrypt_file(&master_key)?))
+        Ok(Some(self.decrypt_bytes(&raw, &master_key)?))
     }
 
     fn load_or_init_for_write(&self) -> Result<(MasterKey, VaultPlaintext), VaultError> {
-        if self.vault_file.exists() {
+        if let Some(raw) = self.read_vault_file_optional()? {
             let Some(master_key) = self.store.load_master_key()? else {
                 return Err(VaultError::DecryptionFailed);
             };
-            let data = self.decrypt_file(&master_key)?;
+            let data = self.decrypt_bytes(&raw, &master_key)?;
             return Ok((master_key, data));
         }
 
@@ -343,12 +454,12 @@ impl Vault {
         Ok((master_key, VaultPlaintext::default()))
     }
 
-    fn decrypt_file(&self, master_key: &MasterKey) -> Result<VaultPlaintext, VaultError> {
-        let raw = fs::read(&self.vault_file).map_err(|err| VaultError::Io {
-            path: self.vault_file.display().to_string(),
-            source: err,
-        })?;
-        let envelope: VaultEnvelope = serde_json::from_slice(&raw)
+    fn decrypt_bytes(
+        &self,
+        raw: &[u8],
+        master_key: &MasterKey,
+    ) -> Result<VaultPlaintext, VaultError> {
+        let envelope: VaultEnvelope = serde_json::from_slice(raw)
             .map_err(|err| VaultError::CorruptVault(format!("invalid envelope JSON: {err}")))?;
         if envelope.version != VAULT_FORMAT_VERSION || envelope.alg != "AES-256-GCM" {
             return Err(VaultError::CorruptVault(format!(
@@ -421,5 +532,207 @@ impl Vault {
             path: self.vault_file.display().to_string(),
             source: err,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::any::Any;
+    use std::collections::HashMap;
+
+    use keyring_core::api::{CredentialApi, CredentialStoreApi};
+    use keyring_core::{Credential, CredentialStore, Entry, Error as KeyringError};
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[derive(Clone, Copy)]
+    enum FailingBehavior {
+        PlatformFailureOnRead,
+        NoStorageAccessOnRead,
+        PlatformFailureOnWrite,
+    }
+
+    struct FailingCred {
+        behavior: FailingBehavior,
+    }
+
+    impl CredentialApi for FailingCred {
+        fn set_secret(&self, _secret: &[u8]) -> keyring_core::Result<()> {
+            match self.behavior {
+                FailingBehavior::NoStorageAccessOnRead => {
+                    Err(KeyringError::NoStorageAccess(Box::new(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "keychain locked",
+                    ))))
+                }
+                FailingBehavior::PlatformFailureOnRead
+                | FailingBehavior::PlatformFailureOnWrite => {
+                    Err(KeyringError::PlatformFailure(Box::new(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "errSecInteractionNotAllowed",
+                    ))))
+                }
+            }
+        }
+
+        fn get_secret(&self) -> keyring_core::Result<Vec<u8>> {
+            match self.behavior {
+                FailingBehavior::PlatformFailureOnRead => {
+                    Err(KeyringError::PlatformFailure(Box::new(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "errSecInteractionNotAllowed",
+                    ))))
+                }
+                FailingBehavior::NoStorageAccessOnRead => {
+                    Err(KeyringError::NoStorageAccess(Box::new(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "no logon session",
+                    ))))
+                }
+                FailingBehavior::PlatformFailureOnWrite => Err(KeyringError::NoEntry),
+            }
+        }
+
+        fn delete_credential(&self) -> keyring_core::Result<()> {
+            Err(KeyringError::NoEntry)
+        }
+
+        fn get_credential(&self) -> keyring_core::Result<Option<Arc<Credential>>> {
+            Ok(None)
+        }
+
+        fn get_specifiers(&self) -> Option<(String, String)> {
+            None
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    struct FailingKeyringStore {
+        behavior: FailingBehavior,
+    }
+
+    impl CredentialStoreApi for FailingKeyringStore {
+        fn vendor(&self) -> String {
+            "test-failing".to_owned()
+        }
+
+        fn id(&self) -> String {
+            "test-failing".to_owned()
+        }
+
+        fn build(
+            &self,
+            _service: &str,
+            _user: &str,
+            _modifiers: Option<&HashMap<&str, &str>>,
+        ) -> keyring_core::Result<Entry> {
+            Ok(Entry::new_with_credential(Arc::new(FailingCred {
+                behavior: self.behavior,
+            })))
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    fn failing_store(behavior: FailingBehavior) -> Arc<CredentialStore> {
+        Arc::new(FailingKeyringStore { behavior })
+    }
+
+    #[test]
+    fn vault_open_options_implements_debug_and_redacts_passphrase() {
+        let opts = VaultOpenOptions {
+            mode: CredentialStoreMode::Age,
+            age_credentials: Some(AgeCredentials::Passphrase(SecretString::from(
+                "top-secret-passphrase".to_owned(),
+            ))),
+        };
+        let rendered = format!("{opts:?}");
+        assert!(!rendered.contains("top-secret-passphrase"));
+        assert!(rendered.contains("REDACTED"));
+    }
+
+    #[test]
+    fn auto_mode_fails_closed_when_os_keyring_unavailable_or_locked_without_age() {
+        let tmp = TempDir::new().expect("tempdir");
+        let paths = ConfigPaths::from_dir(tmp.path());
+        let mut sink = Vec::new();
+
+        // 1. Store::new() itself fails with NoSecureStore
+        let err =
+            Vault::open_with_keyring_loader(&paths, VaultOpenOptions::default(), &mut sink, || {
+                Err(VaultError::NoSecureStore("headless host".to_owned()))
+            })
+            .expect_err("auto must fail closed");
+        assert!(matches!(err, VaultError::NoSecureStore(_)));
+        assert!(!paths.plain_key_file().exists());
+
+        // 2. Store::new() succeeds (Windows / locked macOS), but get_secret fails with PlatformFailure
+        let err =
+            Vault::open_with_keyring_loader(&paths, VaultOpenOptions::default(), &mut sink, || {
+                Ok(KeyringMasterKeyStore::with_store(failing_store(
+                    FailingBehavior::PlatformFailureOnRead,
+                )))
+            })
+            .expect_err("locked keychain without age must fail closed");
+        assert!(matches!(err, VaultError::NoSecureStore(_)));
+        assert!(!paths.plain_key_file().exists());
+    }
+
+    #[test]
+    fn auto_mode_falls_back_to_age_when_store_new_succeeds_but_read_or_write_returns_no_secure_store()
+     {
+        for behavior in [
+            FailingBehavior::PlatformFailureOnRead,
+            FailingBehavior::NoStorageAccessOnRead,
+            FailingBehavior::PlatformFailureOnWrite,
+        ] {
+            let tmp = TempDir::new().expect("tempdir");
+            let paths = ConfigPaths::from_dir(tmp.path());
+            let mut sink = Vec::new();
+            let opts = VaultOpenOptions {
+                mode: CredentialStoreMode::Auto,
+                age_credentials: Some(AgeCredentials::Passphrase(SecretString::from(
+                    "fallback-age-passphrase".to_owned(),
+                ))),
+            };
+
+            let vault = Vault::open_with_keyring_loader(&paths, opts, &mut sink, || {
+                Ok(KeyringMasterKeyStore::with_store(failing_store(behavior)))
+            })
+            .expect("auto falls back to age");
+
+            vault
+                .set(Namespace::Secrets, "db_url", b"postgres://localhost/test")
+                .expect("write succeeds via age fallback");
+            assert_eq!(vault.store_kind(), KeyStoreKind::Age);
+            assert!(paths.age_key_file().exists());
+            assert!(!paths.plain_key_file().exists());
+
+            // Reopen and verify readback via the same Auto fallback
+            let reopened = Vault::open_with_keyring_loader(
+                &paths,
+                VaultOpenOptions {
+                    mode: CredentialStoreMode::Auto,
+                    age_credentials: Some(AgeCredentials::Passphrase(SecretString::from(
+                        "fallback-age-passphrase".to_owned(),
+                    ))),
+                },
+                &mut sink,
+                || Ok(KeyringMasterKeyStore::with_store(failing_store(behavior))),
+            )
+            .expect("reopen auto fallback");
+            let got = reopened
+                .get(Namespace::Secrets, "db_url")
+                .expect("get via age fallback")
+                .expect("secret exists");
+            assert_eq!(got.as_slice(), b"postgres://localhost/test");
+            assert_eq!(reopened.store_kind(), KeyStoreKind::Age);
+        }
     }
 }

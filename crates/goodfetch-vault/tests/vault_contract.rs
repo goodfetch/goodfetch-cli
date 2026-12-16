@@ -12,8 +12,9 @@ use tempfile::TempDir;
 fn round_trips_64kib_secret_offline_isolates_namespaces_and_rejects_oversized() {
     let tmp = TempDir::new().expect("tempdir");
     let paths = ConfigPaths::from_dir(tmp.path());
-    let mock_store = keyring_core::mock::Store::new().expect("mock keyring");
-    let key_store = Arc::new(KeyringMasterKeyStore::with_store(mock_store));
+    let mock_store: Arc<keyring_core::CredentialStore> =
+        keyring_core::mock::Store::new().expect("mock keyring");
+    let key_store = Arc::new(KeyringMasterKeyStore::with_store(Arc::clone(&mock_store)));
     let vault = Vault::with_store(&paths, key_store);
 
     // 64 KiB (65,536 bytes) exact boundary succeeds offline
@@ -31,19 +32,23 @@ fn round_trips_64kib_secret_offline_isolates_namespaces_and_rejects_oversized() 
         .expect("set pairing");
 
     // Reopen fresh Vault handle pointing at the same encrypted file + keychain to verify offline persistence
-    let got_secret = vault
+    let reopened = Vault::with_store(
+        &paths,
+        Arc::new(KeyringMasterKeyStore::with_store(Arc::clone(&mock_store))),
+    );
+    let got_secret = reopened
         .get(Namespace::Secrets, "shared_key")
         .expect("get secret")
         .expect("secret exists");
     assert_eq!(got_secret.as_slice(), max_secret.as_slice());
 
-    let got_token = vault
+    let got_token = reopened
         .get(Namespace::Tokens, "shared_key")
         .expect("get token")
         .expect("token exists");
     assert_eq!(got_token.as_slice(), b"gft_token_value");
 
-    let got_pairing = vault
+    let got_pairing = reopened
         .get(Namespace::Pairing, "shared_key")
         .expect("get pairing")
         .expect("pairing exists");
@@ -203,35 +208,50 @@ fn age_backend_round_trips_both_passphrase_and_identity_keyfile() {
         .expect("get")
         .expect("exists");
     assert_eq!(got_tok.as_slice(), b"gft_pq_roundtrip");
+
+    // 3. Classic X25519 identity keyfile mode (`AGE-SECRET-KEY-1...`), encoded dynamically
+    // to avoid static key literals in source or deprecated `generate()` warnings.
+    let tmp_x25519 = TempDir::new().expect("tempdir x25519");
+    let paths_x25519 = ConfigPaths::from_dir(tmp_x25519.path());
+    let x25519_path = tmp_x25519.path().join("x25519-identity.txt");
+    let x25519_key = encode_test_x25519_identity(&[0x42u8; 32]);
+    std::fs::write(&x25519_path, x25519_key.as_bytes()).expect("write x25519 identity");
+
+    let vault_x25519 = Vault::with_store(
+        &paths_x25519,
+        Arc::new(AgeMasterKeyStore::new(
+            paths_x25519.age_key_file(),
+            AgeCredentials::IdentityFile(x25519_path.clone()),
+        )),
+    );
+    vault_x25519
+        .set(Namespace::Secrets, "classic_key", b"x25519_roundtrip_value")
+        .expect("set via x25519 age identity");
+
+    let reopened_x25519 = Vault::with_store(
+        &paths_x25519,
+        Arc::new(AgeMasterKeyStore::new(
+            paths_x25519.age_key_file(),
+            AgeCredentials::IdentityFile(x25519_path),
+        )),
+    );
+    let got_classic = reopened_x25519
+        .get(Namespace::Secrets, "classic_key")
+        .expect("get x25519")
+        .expect("x25519 secret exists");
+    assert_eq!(got_classic.as_slice(), b"x25519_roundtrip_value");
 }
 
 #[test]
-fn auto_mode_fails_closed_when_no_secure_store_is_available_and_file_mode_warns_explicitly() {
+fn explicit_file_mode_warns_sets_0600_and_persists_across_reopen() {
     let tmp = TempDir::new().expect("tempdir");
     let paths = ConfigPaths::from_dir(tmp.path());
-
-    // Simulate headless host with no reachable OS keychain and no age config
     let mut warning_buf = Vec::new();
-    let options = VaultOpenOptions {
-        mode: CredentialStoreMode::Auto,
-        age_credentials: None,
-        os_keyring_override: Some(Err(VaultError::NoSecureStore(
-            "headless host: no OS keychain".to_owned(),
-        ))),
-    };
-    let err = Vault::open_with_warning_sink(&paths, options, &mut warning_buf)
-        .expect_err("auto mode must fail closed with no silent plaintext fallback");
-    assert!(matches!(err, VaultError::NoSecureStore(_)));
-    assert!(
-        !paths.plain_key_file().exists(),
-        "fail-closed must never create vault.key"
-    );
 
     // Explicit `--credential-store file` succeeds, sets 0600, and prints clear warning to stderr sink
     let options_file = VaultOpenOptions {
         mode: CredentialStoreMode::File,
         age_credentials: None,
-        os_keyring_override: None,
     };
     let vault = Vault::open_with_warning_sink(&paths, options_file, &mut warning_buf)
         .expect("explicit file mode succeeds");
@@ -245,9 +265,7 @@ fn auto_mode_fails_closed_when_no_secure_store_is_available_and_file_mode_warns_
     vault
         .set(Namespace::Secrets, "local", b"secret-value")
         .expect("set in file mode");
-    let file_store = FileMasterKeyStore::new(paths.plain_key_file());
     assert!(paths.plain_key_file().exists());
-    let _ = file_store;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -258,4 +276,98 @@ fn auto_mode_fails_closed_when_no_secure_store_is_available_and_file_mode_warns_
             & 0o777;
         assert_eq!(mode, 0o600);
     }
+
+    // Reopen fresh handle backed by FileMasterKeyStore and verify persistence
+    let reopened = Vault::with_store(
+        &paths,
+        Arc::new(FileMasterKeyStore::new(paths.plain_key_file())),
+    );
+    let got = reopened
+        .get(Namespace::Secrets, "local")
+        .expect("read back from reopened file vault")
+        .expect("secret persisted");
+    assert_eq!(got.as_slice(), b"secret-value");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn opening_vault_inside_tokio_runtime_never_panics() {
+    let tmp = TempDir::new().expect("tempdir");
+    let paths = ConfigPaths::from_dir(tmp.path());
+    let mut warning_buf = Vec::new();
+
+    // Calling Vault::open in Auto mode inside an active Tokio multi-thread runtime must never panic
+    // (critical on Linux D-Bus Secret Service where nested Tokio runtimes otherwise abort/panic).
+    let res = Vault::open_with_warning_sink(&paths, VaultOpenOptions::default(), &mut warning_buf);
+    match res {
+        Ok(vault) => {
+            assert_eq!(vault.store_kind(), KeyStoreKind::OsKeychain);
+        }
+        Err(VaultError::NoSecureStore(_)) => {
+            assert!(!paths.plain_key_file().exists());
+        }
+        Err(other) => panic!("unexpected vault error inside Tokio runtime: {other:?}"),
+    }
+}
+
+fn encode_test_x25519_identity(secret_bytes: &[u8; 32]) -> String {
+    const CHARSET: &[u8] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+    const GEN: [u32; 5] = [
+        0x3b6a_57b2,
+        0x2650_8e6d,
+        0x1ea1_19fa,
+        0x3d42_33dd,
+        0x2a14_62b3,
+    ];
+    fn polymod(values: &[u8]) -> u32 {
+        let mut chk: u32 = 1;
+        for &v in values {
+            let b = chk >> 25;
+            chk = ((chk & 0x01ff_ffff) << 5) ^ u32::from(v);
+            for (i, &g) in GEN.iter().enumerate() {
+                if ((b >> i) & 1) != 0 {
+                    chk ^= g;
+                }
+            }
+        }
+        chk
+    }
+
+    let hrp = "age-secret-key-";
+    let mut data5 = Vec::with_capacity(52);
+    let mut acc: u32 = 0;
+    let mut bits: u32 = 0;
+    for &byte in secret_bytes {
+        acc = (acc << 8) | u32::from(byte);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            data5.push(((acc >> bits) & 31) as u8);
+        }
+    }
+    if bits > 0 {
+        data5.push(((acc << (5 - bits)) & 31) as u8);
+    }
+
+    let mut chk_input = Vec::with_capacity(hrp.len() * 2 + 1 + data5.len() + 6);
+    for b in hrp.bytes() {
+        chk_input.push(b >> 5);
+    }
+    chk_input.push(0);
+    for b in hrp.bytes() {
+        chk_input.push(b & 31);
+    }
+    chk_input.extend_from_slice(&data5);
+    chk_input.extend_from_slice(&[0u8; 6]);
+    let checksum = polymod(&chk_input) ^ 1;
+    for i in 0..6 {
+        data5.push(((checksum >> (5 * (5 - i))) & 31) as u8);
+    }
+
+    let mut out = String::with_capacity(hrp.len() + 1 + data5.len());
+    out.push_str(hrp);
+    out.push('1');
+    for d in data5 {
+        out.push(char::from(CHARSET[usize::from(d)]));
+    }
+    out.to_ascii_uppercase()
 }

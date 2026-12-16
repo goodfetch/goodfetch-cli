@@ -12,7 +12,6 @@ description = "Goodfetch Cloud authentication, secrets, registry, and API comman
 [dependencies]
 clap.workspace = true
 goodfetch-core.workspace = true
-serde_json.workspace = true
 
 [lints]
 workspace = true

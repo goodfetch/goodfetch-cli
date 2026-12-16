@@ -80,6 +80,18 @@ fn version_outputs_human_and_strict_json_without_touching_config_dir() {
         serde_json::from_slice(&json_out.stdout).expect("strict json on stdout");
     assert_eq!(parsed["version"], env!("CARGO_PKG_VERSION"));
     assert!(!cfg.exists());
+
+    // DisplayVersion via clap when global flags precede `--version --json` must also emit strict JSON
+    let clap_json = Command::new(goodfetch_bin())
+        .args(["--profile", "prod", "--version", "--json"])
+        .env("GOODFETCH_CONFIG_DIR", &cfg)
+        .output()
+        .expect("run --profile prod --version --json");
+    assert_eq!(clap_json.status.code(), Some(0));
+    assert!(clap_json.stderr.is_empty());
+    let clap_parsed: serde_json::Value =
+        serde_json::from_slice(&clap_json.stdout).expect("strict json on clap DisplayVersion");
+    assert_eq!(clap_parsed["version"], env!("CARGO_PKG_VERSION"));
 }
 
 #[test]
@@ -115,24 +127,59 @@ fn telemetry_subcommands_honor_json_and_zero_network_calls_on_non_upgrade_comman
     assert_eq!(parsed["effective"], "disabled");
     assert_eq!(parsed["region_mode"], "unknown");
 
-    // 2. GOODFETCH_TELEMETRY=log prints allow-listed JSON to stderr while keeping stdout valid JSON
-    let logged = Command::new(goodfetch_bin())
+    // 2. telemetry status reflects GOODFETCH_TELEMETRY_MODE hint without writing disk or emitting telemetry
+    let status_hint = Command::new(goodfetch_bin())
         .args(["telemetry", "status", "--json"])
+        .env("GOODFETCH_CONFIG_DIR", tmp.path())
+        .env("GOODFETCH_TELEMETRY_MODE", "opt-out")
+        .env("GOODFETCH_TELEMETRY", "log")
+        .env_remove("DO_NOT_TRACK")
+        .output()
+        .expect("telemetry status with hint and log");
+    assert_eq!(status_hint.status.code(), Some(0));
+    let hint_json: serde_json::Value =
+        serde_json::from_slice(&status_hint.stdout).expect("valid status json");
+    assert_eq!(hint_json["region_mode"], "opt-out");
+    assert_eq!(hint_json["effective"], "log-only");
+    assert!(
+        status_hint.stderr.is_empty(),
+        "telemetry subcommands must never print opt-out notices or post-command telemetry, got: {:?}",
+        String::from_utf8_lossy(&status_hint.stderr)
+    );
+
+    // 3. GOODFETCH_TELEMETRY=log on a normal command logs strictly allow-listed boolean flags only
+    let logged = Command::new(goodfetch_bin())
+        .args(["validate", "--json", "--profile", "prod"])
         .env("GOODFETCH_CONFIG_DIR", tmp.path())
         .env_remove("DO_NOT_TRACK")
         .env("GOODFETCH_TELEMETRY", "log")
         .output()
-        .expect("telemetry status with log");
-    assert_eq!(logged.status.code(), Some(0));
+        .expect("validate with log");
     let _stdout_json: serde_json::Value =
         serde_json::from_slice(&logged.stdout).expect("stdout remains strictly valid json");
     let stderr_line = String::from_utf8(logged.stderr).expect("utf8 stderr");
     let event_json: serde_json::Value =
         serde_json::from_str(stderr_line.trim()).expect("stderr carries allow-listed event json");
-    assert_eq!(event_json["command"], "telemetry status");
-    assert_eq!(event_json["exit_code"], 0);
+    assert_eq!(event_json["command"], "validate");
+    assert_eq!(event_json["flags"], serde_json::json!(["--json"]));
 
-    // 3. telemetry enable / disable persist state cleanly
+    // 4. telemetry disable in an opt-out region prints zero notice to stderr
+    let disable_opt_out = Command::new(goodfetch_bin())
+        .args(["telemetry", "disable"])
+        .env("GOODFETCH_CONFIG_DIR", tmp.path())
+        .env("GOODFETCH_TELEMETRY_MODE", "opt-out")
+        .env_remove("DO_NOT_TRACK")
+        .env_remove("GOODFETCH_TELEMETRY")
+        .output()
+        .expect("telemetry disable in opt-out region");
+    assert_eq!(disable_opt_out.status.code(), Some(0));
+    assert!(
+        disable_opt_out.stderr.is_empty(),
+        "telemetry disable must not emit opt-out notice to stderr, got: {:?}",
+        String::from_utf8_lossy(&disable_opt_out.stderr)
+    );
+
+    // 5. telemetry enable / disable persist state cleanly
     let enable = Command::new(goodfetch_bin())
         .args(["telemetry", "enable", "--json"])
         .env("GOODFETCH_CONFIG_DIR", tmp.path())
@@ -301,6 +348,75 @@ async fn upgrade_verifies_sha256_before_extracting_and_replaces_binary_atomicall
         std::fs::read(&target_bin).expect("read upgraded"),
         new_binary
     );
+    let receipt: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(tmp.path().join("install.json")).expect("read install.json receipt"),
+    )
+    .expect("valid install.json");
+    assert_eq!(receipt["method"], "standalone");
+    assert_eq!(receipt["version"], "9.9.9");
+
+    // 3b. Executable path inside npm-cache overrides stale standalone install.json
+    let npm_bin_dir = tmp.path().join("cache/goodfetch/npm-cache/v0.1.0");
+    std::fs::create_dir_all(&npm_bin_dir).expect("mkdir npm-cache");
+    let npm_bin = npm_bin_dir.join(if cfg!(windows) {
+        "goodfetch.exe"
+    } else {
+        "goodfetch"
+    });
+    std::fs::write(&npm_bin, b"npm-binary").expect("write npm bin");
+    let npm_out = tokio::task::spawn_blocking({
+        let cfg = tmp.path().to_path_buf();
+        let target = npm_bin.clone();
+        move || {
+            Command::new(goodfetch_bin())
+                .args(["upgrade", "--json"])
+                .env("GOODFETCH_CONFIG_DIR", &cfg)
+                .env("GOODFETCH_UPGRADE_TARGET_BIN", &target)
+                .env("DO_NOT_TRACK", "1")
+                .output()
+                .expect("upgrade npm")
+        }
+    })
+    .await
+    .expect("join npm");
+    assert_eq!(npm_out.status.code(), Some(0));
+    let npm_json: serde_json::Value = serde_json::from_slice(&npm_out.stdout).expect("npm json");
+    assert_eq!(npm_json["install_method"], "npm");
+    assert_eq!(npm_json["command"], "npm install -g @goodfetch/cli@latest");
+
+    // 3c. Canonicalized Homebrew Cellar symlink overrides stale standalone install.json
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let cellar_dir = tmp.path().join("Cellar/goodfetch/0.1.0/bin");
+        let link_dir = tmp.path().join("usr-local-bin");
+        std::fs::create_dir_all(&cellar_dir).expect("mkdir cellar");
+        std::fs::create_dir_all(&link_dir).expect("mkdir link dir");
+        let cellar_bin = cellar_dir.join("goodfetch");
+        let link_bin = link_dir.join("goodfetch");
+        std::fs::write(&cellar_bin, b"brew-binary").expect("write cellar bin");
+        symlink(&cellar_bin, &link_bin).expect("symlink brew bin");
+
+        let cellar_out = tokio::task::spawn_blocking({
+            let cfg = tmp.path().to_path_buf();
+            let target = link_bin.clone();
+            move || {
+                Command::new(goodfetch_bin())
+                    .args(["upgrade", "--json"])
+                    .env("GOODFETCH_CONFIG_DIR", &cfg)
+                    .env("GOODFETCH_UPGRADE_TARGET_BIN", &target)
+                    .env("DO_NOT_TRACK", "1")
+                    .output()
+                    .expect("upgrade cellar symlink")
+            }
+        })
+        .await
+        .expect("join cellar");
+        assert_eq!(cellar_out.status.code(), Some(0));
+        let cellar_json: serde_json::Value =
+            serde_json::from_slice(&cellar_out.stdout).expect("cellar json");
+        assert_eq!(cellar_json["install_method"], "homebrew");
+    }
 
     // 4. Homebrew install receipt delegates to `brew upgrade` instead of overwriting binary
     std::fs::write(
@@ -383,4 +499,122 @@ async fn non_upgrade_commands_make_zero_background_network_calls() {
         "no background upgrade or pre-consent telemetry HTTP calls may occur"
     );
     server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn enabled_telemetry_does_not_block_cli_exit_against_stalled_collector() {
+    // Warm up the freshly compiled debug binary once so macOS dyld/amfid first-exec overhead
+    // does not skew exit-latency measurement.
+    let _ = Command::new(goodfetch_bin()).arg("--version").output();
+
+    // 1. Stalled collector: parent CLI must exit well before the 750 ms collector timeout
+    let stalled_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind stalled");
+    let stalled_addr = stalled_listener.local_addr().expect("stalled addr");
+    let stalled_server = tokio::spawn(async move {
+        if let Ok((_stream, _)) = stalled_listener.accept().await {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        }
+    });
+
+    let tmp = TempDir::new().expect("tempdir");
+    std::fs::write(
+        tmp.path().join("telemetry.json"),
+        r#"{"install_id":"11111111-2222-4333-8444-555555555555","install_id_rotated_at":"2099-01-01T00:00:00Z","region_mode":"opt-out","consent":"enabled","notice_shown":true}"#,
+    )
+    .expect("write enabled telemetry state");
+
+    let stalled_endpoint = format!("http://{stalled_addr}/v1/cli/events");
+    let started = std::time::Instant::now();
+    let out = tokio::task::spawn_blocking({
+        let cfg = tmp.path().to_path_buf();
+        move || {
+            Command::new(goodfetch_bin())
+                .args(["validate", "--json"])
+                .env("GOODFETCH_CONFIG_DIR", &cfg)
+                .env("GOODFETCH_TELEMETRY_ENDPOINT", &stalled_endpoint)
+                .env_remove("DO_NOT_TRACK")
+                .env_remove("GOODFETCH_TELEMETRY")
+                .output()
+                .expect("run validate with stalled collector")
+        }
+    })
+    .await
+    .expect("join");
+    let elapsed = started.elapsed();
+
+    let _parsed: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("stdout remains valid json");
+    assert!(
+        elapsed < std::time::Duration::from_millis(250),
+        "CLI exit was stalled by telemetry collector: took {elapsed:?}"
+    );
+    stalled_server.abort();
+
+    // 2. Responsive collector: detached background sender delivers the allow-listed POST
+    let live_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind live");
+    let live_addr = live_listener.local_addr().expect("live addr");
+    let live_server = tokio::spawn(async move {
+        let (mut stream, _) = live_listener.accept().await.expect("accept live");
+        let mut req_bytes = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            let n = stream.read(&mut chunk).await.expect("read live");
+            if n == 0 {
+                break;
+            }
+            req_bytes.extend_from_slice(&chunk[..n]);
+            if let Some(header_end) = req_bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                let headers = String::from_utf8_lossy(&req_bytes[..header_end]);
+                let content_len = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                if req_bytes.len() >= header_end + 4 + content_len {
+                    break;
+                }
+            }
+        }
+        let req = String::from_utf8_lossy(&req_bytes).into_owned();
+        let _ = stream
+            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await;
+        req
+    });
+
+    let live_endpoint = format!("http://{live_addr}/v1/cli/events");
+    let _ = tokio::task::spawn_blocking({
+        let cfg = tmp.path().to_path_buf();
+        move || {
+            Command::new(goodfetch_bin())
+                .args(["validate", "--json", "--profile", "prod"])
+                .env("GOODFETCH_CONFIG_DIR", &cfg)
+                .env("GOODFETCH_TELEMETRY_ENDPOINT", &live_endpoint)
+                .env_remove("DO_NOT_TRACK")
+                .env_remove("GOODFETCH_TELEMETRY")
+                .output()
+                .expect("run validate with live collector")
+        }
+    })
+    .await
+    .expect("join live");
+
+    let received = tokio::time::timeout(std::time::Duration::from_secs(3), live_server)
+        .await
+        .expect("detached sender must deliver event")
+        .expect("join live server");
+    assert!(received.starts_with("POST /v1/cli/events HTTP/"));
+    let body = received
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b)
+        .expect("http body");
+    let payload: serde_json::Value = serde_json::from_str(body).expect("json body");
+    assert_eq!(payload["command"], "validate");
+    assert_eq!(payload["flags"], serde_json::json!(["--json"]));
 }

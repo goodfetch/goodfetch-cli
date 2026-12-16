@@ -26,6 +26,7 @@ const UPGRADE_BASE_URL_ENV: &str = "GOODFETCH_UPGRADE_BASE_URL";
 /// Optional target executable path override for local deterministic upgrade tests.
 const UPGRADE_TARGET_BIN_ENV: &str = "GOODFETCH_UPGRADE_TARGET_BIN";
 
+const MAX_METADATA_RESPONSE_BYTES: u64 = 1024 * 1024;
 const MAX_RELEASE_ARCHIVE_BYTES: u64 = 150 * 1024 * 1024;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -81,6 +82,8 @@ enum UpgradeError {
     },
     #[error("invalid version tag `{0}`")]
     InvalidVersion(String),
+    #[error("HTTP request timed out: {0}")]
+    Timeout(String),
     #[error("HTTP request failed: {0}")]
     Http(String),
     #[error("release `{0}` was not found")]
@@ -104,6 +107,7 @@ impl UpgradeError {
         match self {
             Self::UnsupportedPlatform { .. } => "unsupported_platform",
             Self::InvalidVersion(_) => "invalid_version",
+            Self::Timeout(_) => "timeout",
             Self::Http(_) => "network_error",
             Self::NotFound(_) => "release_not_found",
             Self::ChecksumMissing { .. } | Self::ChecksumMismatch { .. } => "checksum_mismatch",
@@ -115,6 +119,7 @@ impl UpgradeError {
     const fn exit_code(&self) -> ExitCode {
         match self {
             Self::InvalidVersion(_) => ExitCode::InvalidInput,
+            Self::Timeout(_) => ExitCode::Timeout,
             Self::NotFound(_) => ExitCode::NotFound,
             Self::UnsupportedPlatform { .. }
             | Self::Http(_)
@@ -128,16 +133,24 @@ impl UpgradeError {
 
 /// Executes `goodfetch upgrade`. Never invoked implicitly by any other command.
 pub async fn dispatch_upgrade(args: UpgradeArgs, ctx: &CliContext) -> CommandOutcome {
-    match run_upgrade(&args, ctx).await {
+    let mut outcome = match run_upgrade(&args, ctx, HTTP_TIMEOUT).await {
         Ok(outcome) => outcome,
         Err(err) => {
             print_error(ctx.output, err.code(), &err.to_string(), err.exit_code());
             CommandOutcome::with_exit(err.exit_code())
         }
+    };
+    if args.check {
+        outcome = outcome.with_flag("--check");
     }
+    outcome
 }
 
-async fn run_upgrade(args: &UpgradeArgs, ctx: &CliContext) -> Result<CommandOutcome, UpgradeError> {
+async fn run_upgrade(
+    args: &UpgradeArgs,
+    ctx: &CliContext,
+    timeout: Duration,
+) -> Result<CommandOutcome, UpgradeError> {
     let target_bin = resolve_target_bin()?;
     let method = detect_install_method(&ctx.paths, &target_bin);
 
@@ -187,7 +200,7 @@ async fn run_upgrade(args: &UpgradeArgs, ctx: &CliContext) -> Result<CommandOutc
         .filter(|v| !v.trim().is_empty());
 
     let client = reqwest::Client::builder()
-        .timeout(HTTP_TIMEOUT)
+        .timeout(timeout)
         .user_agent(format!("goodfetch-cli/{}", ctx.cli_version))
         .build()
         .map_err(|err| UpgradeError::Http(err.to_string()))?;
@@ -238,7 +251,8 @@ async fn run_upgrade(args: &UpgradeArgs, ctx: &CliContext) -> Result<CommandOutc
     })?;
 
     let archive_url = format!("{download_root}/{asset}");
-    let archive_bytes = fetch_bytes(&client, &archive_url, &ctx.paths).await?;
+    let archive_bytes =
+        fetch_bytes(&client, &archive_url, &ctx.paths, MAX_RELEASE_ARCHIVE_BYTES).await?;
     let actual_sha = sha256_hex(&archive_bytes);
     if !actual_sha.eq_ignore_ascii_case(&expected_sha) {
         return Err(UpgradeError::ChecksumMismatch {
@@ -287,23 +301,38 @@ fn resolve_target_bin() -> Result<PathBuf, UpgradeError> {
 }
 
 fn detect_install_method(paths: &ConfigPaths, exe_path: &Path) -> InstallMethod {
-    if let Ok(raw) = fs::read(paths.install_receipt_file())
-        && let Ok(receipt) = serde_json::from_slice::<InstallReceipt>(&raw)
-    {
-        return receipt.method;
+    let canonical = fs::canonicalize(exe_path).unwrap_or_else(|_| exe_path.to_path_buf());
+    for candidate in [&canonical, exe_path] {
+        if let Some(method) = detect_install_method_from_path(candidate) {
+            return method;
+        }
     }
 
+    if let Ok(raw) = fs::read(paths.install_receipt_file()) {
+        let trimmed = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&raw);
+        if let Ok(receipt) = serde_json::from_slice::<InstallReceipt>(trimmed) {
+            return receipt.method;
+        }
+    }
+
+    InstallMethod::Standalone
+}
+
+fn detect_install_method_from_path(exe_path: &Path) -> Option<InstallMethod> {
     let normalized = exe_path.to_string_lossy().replace('\\', "/");
     if normalized.contains("/Cellar/goodfetch/")
         || normalized.contains("/homebrew/")
         || normalized.contains("/linuxbrew/")
     {
-        return InstallMethod::Homebrew;
+        return Some(InstallMethod::Homebrew);
     }
-    if normalized.contains("/node_modules/") || normalized.contains("@goodfetch/cli") {
-        return InstallMethod::Npm;
+    if normalized.contains("/goodfetch/npm-cache/")
+        || normalized.contains("/node_modules/")
+        || normalized.contains("@goodfetch/cli")
+    {
+        return Some(InstallMethod::Npm);
     }
-    InstallMethod::Standalone
+    None
 }
 
 fn platform_asset_name(os: &'static str, arch: &'static str) -> Result<&'static str, UpgradeError> {
@@ -345,12 +374,20 @@ async fn fetch_latest_tag(
     normalize_release_tag(&parsed.tag_name)
 }
 
+fn map_reqwest_error(err: reqwest::Error) -> UpgradeError {
+    if err.is_timeout() {
+        UpgradeError::Timeout(err.to_string())
+    } else {
+        UpgradeError::Http(err.to_string())
+    }
+}
+
 async fn fetch_text(
     client: &reqwest::Client,
     url: &str,
     paths: &ConfigPaths,
 ) -> Result<String, UpgradeError> {
-    let bytes = fetch_bytes(client, url, paths).await?;
+    let bytes = fetch_bytes(client, url, paths, MAX_METADATA_RESPONSE_BYTES).await?;
     String::from_utf8(bytes)
         .map_err(|err| UpgradeError::Http(format!("response was not valid UTF-8: {err}")))
 }
@@ -359,12 +396,9 @@ async fn fetch_bytes(
     client: &reqwest::Client,
     url: &str,
     paths: &ConfigPaths,
+    max_bytes: u64,
 ) -> Result<Vec<u8>, UpgradeError> {
-    let resp = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|err| UpgradeError::Http(err.to_string()))?;
+    let mut resp = client.get(url).send().await.map_err(map_reqwest_error)?;
 
     let mode_header = resp
         .headers()
@@ -384,16 +418,32 @@ async fn fetch_bytes(
             "unexpected HTTP status {status} for {url}"
         )));
     }
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|err| UpgradeError::Http(err.to_string()))?;
-    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_RELEASE_ARCHIVE_BYTES {
-        return Err(UpgradeError::InvalidArchive(
-            "downloaded archive exceeds maximum release size".to_owned(),
-        ));
+    if let Some(content_len) = resp.content_length()
+        && content_len > max_bytes
+    {
+        return Err(UpgradeError::InvalidArchive(format!(
+            "response exceeds maximum allowed size ({content_len} > {max_bytes} bytes)"
+        )));
     }
-    Ok(bytes.to_vec())
+
+    let initial_cap = resp
+        .content_length()
+        .and_then(|len| usize::try_from(len.min(max_bytes)).ok())
+        .unwrap_or(0)
+        .min(1024 * 1024);
+    let mut out = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = resp.chunk().await.map_err(map_reqwest_error)? {
+        let next_len = u64::try_from(out.len())
+            .unwrap_or(u64::MAX)
+            .saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
+        if next_len > max_bytes {
+            return Err(UpgradeError::InvalidArchive(format!(
+                "response exceeds maximum allowed size ({max_bytes} bytes)"
+            )));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
 }
 
 fn find_checksum_in_manifest(sums: &str, asset: &str) -> Option<String> {
@@ -414,48 +464,77 @@ fn find_checksum_in_manifest(sums: &str, asset: &str) -> Option<String> {
 }
 
 fn extract_release_binary(asset: &str, archive_bytes: &[u8]) -> Result<Vec<u8>, UpgradeError> {
+    extract_release_binary_with_limit(asset, archive_bytes, MAX_RELEASE_ARCHIVE_BYTES)
+}
+
+fn extract_release_binary_with_limit(
+    asset: &str,
+    archive_bytes: &[u8],
+    max_unpacked_bytes: u64,
+) -> Result<Vec<u8>, UpgradeError> {
     if asset.ends_with(".zip") {
-        return extract_single_zip_file(archive_bytes, "goodfetch.exe", MAX_RELEASE_ARCHIVE_BYTES)
+        return extract_single_zip_file(archive_bytes, "goodfetch.exe", max_unpacked_bytes)
             .map_err(|err| UpgradeError::InvalidArchive(err.to_string()));
     }
 
     if asset.ends_with(".tar.gz") {
         let decoder = GzDecoder::new(archive_bytes);
-        let mut archive = tar::Archive::new(decoder);
-        let entries = archive
-            .entries()
-            .map_err(|err| UpgradeError::InvalidArchive(err.to_string()))?;
-
-        for entry_res in entries {
-            let mut entry =
-                entry_res.map_err(|err| UpgradeError::InvalidArchive(err.to_string()))?;
-            let path = entry
-                .path()
+        let mut limited = decoder.take(max_unpacked_bytes.saturating_add(1));
+        let result: Result<Option<Vec<u8>>, UpgradeError> = (|| {
+            let mut archive = tar::Archive::new(&mut limited);
+            let entries = archive
+                .entries()
                 .map_err(|err| UpgradeError::InvalidArchive(err.to_string()))?;
-            let path_str = path.to_string_lossy();
-            let normalized = path_str.strip_prefix("./").unwrap_or(&path_str);
-            if normalized == "goodfetch" {
-                if !entry.header().entry_type().is_file() {
-                    return Err(UpgradeError::InvalidArchive(
-                        "`goodfetch` entry in release archive must be a regular file".to_owned(),
-                    ));
-                }
-                let size = entry.size();
-                if size > MAX_RELEASE_ARCHIVE_BYTES {
-                    return Err(UpgradeError::InvalidArchive(
-                        "extracted binary exceeds maximum size".to_owned(),
-                    ));
-                }
-                let mut out = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
-                entry
-                    .read_to_end(&mut out)
+
+            for entry_res in entries {
+                let mut entry =
+                    entry_res.map_err(|err| UpgradeError::InvalidArchive(err.to_string()))?;
+                let path = entry
+                    .path()
                     .map_err(|err| UpgradeError::InvalidArchive(err.to_string()))?;
-                return Ok(out);
+                let path_str = path.to_string_lossy();
+                let normalized = path_str.strip_prefix("./").unwrap_or(&path_str);
+                if normalized == "goodfetch" {
+                    if !entry.header().entry_type().is_file() {
+                        return Err(UpgradeError::InvalidArchive(
+                            "`goodfetch` entry in release archive must be a regular file"
+                                .to_owned(),
+                        ));
+                    }
+                    let size = entry.size();
+                    if size > max_unpacked_bytes {
+                        return Err(UpgradeError::InvalidArchive(
+                            "extracted binary exceeds maximum size".to_owned(),
+                        ));
+                    }
+                    let mut out =
+                        Vec::with_capacity(usize::try_from(size.min(1024 * 1024)).unwrap_or(0));
+                    entry
+                        .read_to_end(&mut out)
+                        .map_err(|err| UpgradeError::InvalidArchive(err.to_string()))?;
+                    if u64::try_from(out.len()).unwrap_or(u64::MAX) > max_unpacked_bytes {
+                        return Err(UpgradeError::InvalidArchive(
+                            "extracted binary exceeds maximum size".to_owned(),
+                        ));
+                    }
+                    return Ok(Some(out));
+                }
             }
+            Ok(None)
+        })();
+
+        if limited.limit() == 0 {
+            return Err(UpgradeError::InvalidArchive(
+                "decompressed release archive exceeds maximum size".to_owned(),
+            ));
         }
-        return Err(UpgradeError::InvalidArchive(
-            "expected flat `goodfetch` binary at archive root".to_owned(),
-        ));
+
+        return match result? {
+            Some(bytes) => Ok(bytes),
+            None => Err(UpgradeError::InvalidArchive(
+                "expected flat `goodfetch` binary at archive root".to_owned(),
+            )),
+        };
     }
 
     Err(UpgradeError::InvalidArchive(format!(
@@ -560,4 +639,122 @@ fn write_install_receipt(
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
     write_atomic(&paths.install_receipt_file(), &encoded, false)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use tempfile::TempDir;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fetch_bytes_maps_http_timeout_to_semantic_exit_code_4() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            if let Ok((_stream, _)) = listener.accept().await {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+
+        let tmp = TempDir::new().expect("tempdir");
+        let paths = ConfigPaths::from_dir(tmp.path());
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_millis(120))
+            .build()
+            .expect("client");
+
+        let url = format!("http://{addr}/latest.json");
+        let err = fetch_bytes(&client, &url, &paths, MAX_METADATA_RESPONSE_BYTES)
+            .await
+            .expect_err("stalled server must time out");
+        assert!(matches!(err, UpgradeError::Timeout(_)));
+        assert_eq!(err.code(), "timeout");
+        assert_eq!(err.exit_code(), ExitCode::Timeout);
+        assert_eq!(err.exit_code().as_u8(), 4);
+
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fetch_bytes_enforces_streaming_byte_cap_without_buffering_past_limit() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 2048];
+                let _ = stream.read(&mut req_buf).await;
+                let header =
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(header.as_bytes()).await;
+                let chunk = vec![b'A'; 4096];
+                for _ in 0..8 {
+                    let frame = format!("{:x}\r\n", chunk.len());
+                    if stream.write_all(frame.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    if stream.write_all(&chunk).await.is_err() {
+                        break;
+                    }
+                    if stream.write_all(b"\r\n").await.is_err() {
+                        break;
+                    }
+                }
+                let _ = stream.write_all(b"0\r\n\r\n").await;
+                let _ = stream.flush().await;
+            }
+        });
+
+        let tmp = TempDir::new().expect("tempdir");
+        let paths = ConfigPaths::from_dir(tmp.path());
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .expect("client");
+
+        let url = format!("http://{addr}/oversized");
+        let err = fetch_bytes(&client, &url, &paths, 1024)
+            .await
+            .expect_err("stream exceeding byte cap must fail closed");
+        assert!(matches!(err, UpgradeError::InvalidArchive(_)));
+
+        server.abort();
+    }
+
+    #[test]
+    fn extract_release_binary_caps_decompressed_tar_gz_stream() {
+        let decoy = vec![0u8; 32 * 1024];
+        let payload = b"#!/bin/sh\necho hi\n";
+        let mut tar_buf = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_buf);
+            let mut decoy_hdr = tar::Header::new_gnu();
+            decoy_hdr.set_size(decoy.len() as u64);
+            decoy_hdr.set_mode(0o644);
+            decoy_hdr.set_cksum();
+            builder
+                .append_data(&mut decoy_hdr, "decoy.bin", decoy.as_slice())
+                .expect("append decoy");
+
+            let mut bin_hdr = tar::Header::new_gnu();
+            bin_hdr.set_size(payload.len() as u64);
+            bin_hdr.set_mode(0o755);
+            bin_hdr.set_cksum();
+            builder
+                .append_data(&mut bin_hdr, "goodfetch", payload.as_slice())
+                .expect("append bin");
+            builder.finish().expect("finish tar");
+        }
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::best());
+        encoder.write_all(&tar_buf).expect("gzip write");
+        let gz = encoder.finish().expect("gzip finish");
+
+        let err = extract_release_binary_with_limit("goodfetch-linux-x64.tar.gz", &gz, 4096)
+            .expect_err("gzip bomb exceeding decompression cap must fail closed");
+        assert!(matches!(err, UpgradeError::InvalidArchive(_)));
+    }
 }

@@ -309,3 +309,113 @@ async fn emits_strict_allow_listed_json_payload_on_log_and_async_eu_collector() 
         "11111111-2222-4333-a111-555555555555"
     );
 }
+
+#[test]
+fn telemetry_state_strips_bom_fails_closed_on_corrupt_json_and_rotates_placeholder_uuids() {
+    // 1. BOM-prefixed telemetry.json (such as PowerShell 5.1 output) parses cleanly
+    let tmp_bom = TempDir::new().expect("tempdir bom");
+    let paths_bom = ConfigPaths::from_dir(tmp_bom.path());
+    let valid_uuid = "11111111-2222-4333-8444-555555555555";
+    let bom_payload = format!(
+        "\u{feff}{{\"install_id\":\"{valid_uuid}\",\"install_id_rotated_at\":\"2099-01-01T00:00:00Z\",\"region_mode\":\"opt-in\",\"consent\":\"enabled\",\"notice_shown\":true}}"
+    );
+    std::fs::write(paths_bom.telemetry_file(), bom_payload.as_bytes()).expect("write bom");
+    let loaded = TelemetryState::load_or_init(&paths_bom).expect("load bom");
+    assert_eq!(loaded.install_id, valid_uuid);
+    assert_eq!(loaded.region_mode, Some(TelemetryMode::OptIn));
+    assert_eq!(loaded.consent, ConsentState::Enabled);
+
+    // 2. Corrupt telemetry.json fails closed to Disabled (even with opt-out region hint)
+    let tmp_corrupt = TempDir::new().expect("tempdir corrupt");
+    let paths_corrupt = ConfigPaths::from_dir(tmp_corrupt.path());
+    std::fs::write(paths_corrupt.telemetry_file(), b"{not valid json").expect("write corrupt");
+    let corrupt_state = TelemetryState::load_or_init(&paths_corrupt).expect("load corrupt");
+    assert_eq!(corrupt_state.consent, ConsentState::Disabled);
+
+    let env_opt_out = TelemetryEnv {
+        region_mode_hint: Some(TelemetryMode::OptOut),
+        ..TelemetryEnv::empty()
+    };
+    let mut stdin = Cursor::new(Vec::new());
+    let mut stderr = Vec::new();
+    let decision = prepare_session(
+        &paths_corrupt,
+        &env_opt_out,
+        OutputMode::Human,
+        TTY_NONE,
+        &mut stdin,
+        &mut stderr,
+    )
+    .expect("prepare corrupt");
+    assert_eq!(decision.policy, EffectivePolicy::Disabled);
+    assert!(stderr.is_empty());
+
+    // 3. Placeholder / nil / invalid install_id rotates immediately even if rotated_at is fresh
+    for bad_id in [
+        "00000000-0000-4000-8000-000000000000",
+        "00000000-0000-0000-0000-000000000000",
+        "not-a-uuid",
+    ] {
+        let tmp_bad = TempDir::new().expect("tempdir bad id");
+        let paths_bad = ConfigPaths::from_dir(tmp_bad.path());
+        let payload = format!(
+            "{{\"install_id\":\"{bad_id}\",\"install_id_rotated_at\":\"2099-01-01T00:00:00Z\",\"region_mode\":\"opt-in\",\"consent\":\"unset\",\"notice_shown\":false}}"
+        );
+        std::fs::write(paths_bad.telemetry_file(), payload.as_bytes()).expect("write bad id");
+        let rotated = TelemetryState::load_or_init(&paths_bad).expect("rotate bad id");
+        assert_ne!(rotated.install_id, bad_id);
+        let parsed_uuid = uuid::Uuid::parse_str(&rotated.install_id).expect("valid rotated uuid");
+        assert!(!parsed_uuid.is_nil());
+    }
+}
+
+#[test]
+fn dnt_and_env_disable_never_write_telemetry_json_and_from_metrics_validates_flag_syntax() {
+    let tmp = TempDir::new().expect("tempdir");
+    let paths = ConfigPaths::from_dir(tmp.path());
+    let env_dnt_opt_out = TelemetryEnv {
+        do_not_track: true,
+        region_mode_hint: Some(TelemetryMode::OptOut),
+        ..TelemetryEnv::empty()
+    };
+    let mut stdin = Cursor::new(Vec::new());
+    let mut stderr = Vec::new();
+    let decision = prepare_session(
+        &paths,
+        &env_dnt_opt_out,
+        OutputMode::Human,
+        TTY_NONE,
+        &mut stdin,
+        &mut stderr,
+    )
+    .expect("dnt with opt-out hint");
+    assert_eq!(decision.policy, EffectivePolicy::Disabled);
+    assert!(
+        !paths.telemetry_file().exists(),
+        "DO_NOT_TRACK=1 must not write telemetry.json to disk"
+    );
+
+    let event = TelemetryEvent::from_metrics(
+        "0.1.0",
+        CommandMetrics {
+            command: "validate".to_owned(),
+            flags: vec![
+                "--json".to_owned(),
+                "--check".to_owned(),
+                "-V".to_owned(),
+                "-my-secret-value".to_owned(),
+                "--SecretToken".to_owned(),
+                "--".to_owned(),
+                "---triple".to_owned(),
+                "--bad_underscore".to_owned(),
+                "--path/slash".to_owned(),
+            ],
+            runtime_kind: None,
+            exit_code: 0,
+            duration_ms: 5,
+        },
+        &TelemetryEnv::empty(),
+        "11111111-2222-4333-8444-555555555555".to_owned(),
+    );
+    assert_eq!(event.flags, vec!["--check", "--json", "-V"]);
+}

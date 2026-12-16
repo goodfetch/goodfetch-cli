@@ -23,6 +23,13 @@ need_cmd() {
   fi
 }
 
+is_valid_version() {
+  case "$1" in
+    "" | *[!0-9A-Za-z.+-]*) return 1 ;;
+  esac
+  awk 'BEGIN { exit !(ARGV[1] ~ /^v?[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.+-]*)?$/) }' "$1"
+}
+
 detect_platform() {
   os_raw="$(uname -s)"
   arch_raw="$(uname -m)"
@@ -106,9 +113,8 @@ write_install_receipt() {
     opt-in | opt-out)
       if [ ! -f "$cfg_dir/telemetry.json" ]; then
         telem_tmp="$cfg_dir/.telemetry.json.tmp.$$"
-        # Use a placeholder install_id only if telemetry.json does not exist; CLI rotates/validates on load.
-        now_utc="$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || printf '1970-01-01T00:00:00Z')"
-        printf '{\n  "install_id": "00000000-0000-4000-8000-000000000000",\n  "install_id_rotated_at": "%s",\n  "region_mode": "%s",\n  "consent": "unset",\n  "notice_shown": false\n}\n' "$now_utc" "$TELEMETRY_MODE_HINT" >"$telem_tmp"
+        # Placeholder install_id with epoch rotated_at forces immediate UUID rotation on first CLI load.
+        printf '{\n  "install_id": "00000000-0000-4000-8000-000000000000",\n  "install_id_rotated_at": "1970-01-01T00:00:00Z",\n  "region_mode": "%s",\n  "consent": "unset",\n  "notice_shown": false\n}\n' "$TELEMETRY_MODE_HINT" >"$telem_tmp"
         mv "$telem_tmp" "$cfg_dir/telemetry.json"
       fi
       ;;
@@ -121,6 +127,10 @@ main() {
   need_cmd mktemp
   need_cmd awk
   detect_platform
+
+  if [ "$VERSION" != "latest" ] && ! is_valid_version "$VERSION"; then
+    fail "invalid GOODFETCH_VERSION '${VERSION}': expected 'latest' or a semantic version tag (for example v0.1.0)"
+  fi
 
   if [ -n "$BASE_URL" ]; then
     download_base="${BASE_URL%/}"
@@ -135,8 +145,12 @@ main() {
   fi
 
   tmpdir="$(mktemp -d "${TMPDIR:-/tmp}/goodfetch-install.XXXXXX")"
+  staged=""
   cleanup() {
     rm -rf "$tmpdir"
+    if [ -n "$staged" ] && [ -e "$staged" ]; then
+      rm -f "$staged"
+    fi
   }
   trap cleanup EXIT INT TERM
 
@@ -167,8 +181,13 @@ main() {
   cp "$extract_dir/goodfetch" "$staged"
   chmod 0755 "$staged"
   mv "$staged" "$INSTALL_DIR/goodfetch"
+  staged=""
 
-  reported_ver="$("$INSTALL_DIR/goodfetch" --version 2>/dev/null | awk '{print $NF}' || printf '%s' "$VERSION")"
+  ver_out="$("$INSTALL_DIR/goodfetch" --version 2>/dev/null || true)"
+  reported_ver="$(printf '%s\n' "$ver_out" | awk 'NF { print $NF; exit }')"
+  if [ -z "$reported_ver" ] || ! is_valid_version "$reported_ver"; then
+    reported_ver="${VERSION#v}"
+  fi
   write_install_receipt "$reported_ver"
 
   printf 'Installed goodfetch (%s) to %s/goodfetch\n' "$reported_ver" "$INSTALL_DIR"

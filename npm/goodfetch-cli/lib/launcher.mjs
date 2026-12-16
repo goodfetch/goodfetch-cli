@@ -7,6 +7,10 @@ import path from 'node:path';
 export const DEFAULT_DOWNLOAD_BASE_URL =
   'https://github.com/goodfetch/goodfetch-cli/releases/download';
 
+const FETCH_TIMEOUT_MS = 30_000;
+const MAX_MANIFEST_BYTES = 1024 * 1024;
+const MAX_ARCHIVE_BYTES = 150 * 1024 * 1024;
+
 /**
  * Maps Node.js process.platform + process.arch to the exact GitHub Release asset filename.
  */
@@ -86,26 +90,63 @@ export function resolveConfigDir() {
   return path.join(base, 'goodfetch');
 }
 
-function writeNpmInstallReceipt(version) {
-  const cfgDir = resolveConfigDir();
+function writeNpmInstallReceipt(version, cfgDir = resolveConfigDir()) {
   const receiptPath = path.join(cfgDir, 'install.json');
   if (fs.existsSync(receiptPath)) {
     return;
   }
   fs.mkdirSync(cfgDir, { recursive: true });
   const tmpPath = path.join(cfgDir, `.install.json.tmp.${process.pid}`);
-  fs.writeFileSync(tmpPath, JSON.stringify({ method: 'npm', version }, null, 2) + '\n', 'utf8');
-  fs.renameSync(tmpPath, receiptPath);
+  try {
+    fs.writeFileSync(tmpPath, JSON.stringify({ method: 'npm', version }, null, 2) + '\n', 'utf8');
+    fs.renameSync(tmpPath, receiptPath);
+  } catch (err) {
+    try {
+      fs.rmSync(tmpPath, { force: true });
+    } catch {
+      // Ignore cleanup errors
+    }
+    throw err;
+  }
 }
 
-async function fetchBuffer(url) {
+async function fetchBuffer(url, maxBytes, timeoutMs = FETCH_TIMEOUT_MS) {
   const response = await fetch(url, {
     headers: { 'user-agent': 'goodfetch-npm-launcher' },
+    signal: AbortSignal.timeout(timeoutMs),
   });
   if (!response.ok) {
     throw new Error(`Failed to fetch ${url}: HTTP ${response.status}`);
   }
-  return Buffer.from(await response.arrayBuffer());
+  const contentLengthHeader = response.headers.get('content-length');
+  if (contentLengthHeader) {
+    const declared = Number(contentLengthHeader);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      await response.body?.cancel().catch(() => {});
+      throw new Error(`Response for ${url} exceeds maximum allowed size (${maxBytes} bytes)`);
+    }
+  }
+  if (!response.body) {
+    return Buffer.alloc(0);
+  }
+  const reader = response.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error(`Response for ${url} exceeds maximum allowed size (${maxBytes} bytes)`);
+      }
+      chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks, total);
 }
 
 function extractFlatArchive(archivePath, extractDir, format, binaryName) {
@@ -152,6 +193,7 @@ export async function ensureBinary({
   arch = process.arch,
   baseUrl = process.env.GOODFETCH_DOWNLOAD_BASE_URL || DEFAULT_DOWNLOAD_BASE_URL,
   cacheDir = defaultCacheDir(),
+  configDir = resolveConfigDir(),
   binaryPathOverride = process.env.GOODFETCH_BINARY_PATH || '',
 } = {}) {
   if (binaryPathOverride) {
@@ -171,16 +213,17 @@ export async function ensureBinary({
   }
 
   const releaseBase = `${baseUrl.replace(/\/$/, '')}/${tag}`;
-  const sumsBuf = await fetchBuffer(`${releaseBase}/SHA256SUMS.txt`);
+  const sumsBuf = await fetchBuffer(`${releaseBase}/SHA256SUMS.txt`, MAX_MANIFEST_BYTES);
   const expectedSha = parseChecksumManifest(sumsBuf.toString('utf8'), asset);
   if (!expectedSha) {
     throw new Error(`SHA256SUMS.txt missing checksum entry for ${asset}`);
   }
 
-  const archiveBuf = await fetchBuffer(`${releaseBase}/${asset}`);
+  const archiveBuf = await fetchBuffer(`${releaseBase}/${asset}`, MAX_ARCHIVE_BYTES);
   verifySha256(archiveBuf, expectedSha);
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'goodfetch-npm-'));
+  let stagedPath = null;
   try {
     const archivePath = path.join(tmpDir, asset);
     fs.writeFileSync(archivePath, archiveBuf);
@@ -192,18 +235,22 @@ export async function ensureBinary({
     );
 
     fs.mkdirSync(versionDir, { recursive: true });
-    const stagedPath = path.join(versionDir, `.${binaryName}.tmp.${process.pid}`);
+    stagedPath = path.join(versionDir, `.${binaryName}.tmp.${process.pid}`);
     fs.copyFileSync(extractedPath, stagedPath);
     if (platform !== 'win32') {
       fs.chmodSync(stagedPath, 0o755);
     }
     fs.renameSync(stagedPath, targetPath);
+    stagedPath = null;
   } finally {
+    if (stagedPath) {
+      fs.rmSync(stagedPath, { force: true });
+    }
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 
   try {
-    writeNpmInstallReceipt(version.replace(/^v/, ''));
+    writeNpmInstallReceipt(version.replace(/^v/, ''), configDir);
   } catch {
     // Best-effort install receipt; never fail execution if config dir is read-only.
   }

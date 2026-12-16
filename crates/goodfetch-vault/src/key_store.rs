@@ -31,26 +31,40 @@ pub struct MasterKey(SecretBox<[u8; MASTER_KEY_LEN]>);
 impl MasterKey {
     /// Generates a cryptographically secure random 32-byte master key.
     pub fn generate() -> Result<Self, VaultError> {
-        let mut raw = Zeroizing::new([0u8; MASTER_KEY_LEN]);
-        getrandom::fill(raw.as_mut())
-            .map_err(|err| VaultError::Crypto(format!("failed to draw OS entropy: {err}")))?;
-        let key = SecretBox::new(Box::new(*raw));
+        let mut fill_err: Option<VaultError> = None;
+        let key = SecretBox::init_with_mut(|buf: &mut [u8; MASTER_KEY_LEN]| {
+            if let Err(err) = getrandom::fill(buf) {
+                fill_err = Some(VaultError::Crypto(format!(
+                    "failed to draw OS entropy: {err}"
+                )));
+            }
+        });
+        if let Some(err) = fill_err {
+            return Err(err);
+        }
         Ok(Self(key))
     }
 
     /// Constructs a master key from exact 32-byte key material.
     pub fn from_bytes(mut bytes: [u8; MASTER_KEY_LEN]) -> Self {
-        let key = SecretBox::new(Box::new(bytes));
+        let key = SecretBox::init_with_mut(|buf: &mut [u8; MASTER_KEY_LEN]| {
+            buf.copy_from_slice(&bytes);
+        });
         bytes.zeroize();
         Self(key)
     }
 
     /// Parses a master key from a 32-byte slice.
     pub fn from_slice(slice: &[u8]) -> Result<Self, VaultError> {
-        let bytes: [u8; MASTER_KEY_LEN] = slice.try_into().map_err(|_| {
-            VaultError::CorruptVault("master key must be exactly 32 bytes".to_owned())
-        })?;
-        Ok(Self::from_bytes(bytes))
+        if slice.len() != MASTER_KEY_LEN {
+            return Err(VaultError::CorruptVault(
+                "master key must be exactly 32 bytes".to_owned(),
+            ));
+        }
+        let key = SecretBox::init_with_mut(|buf: &mut [u8; MASTER_KEY_LEN]| {
+            buf.copy_from_slice(slice);
+        });
+        Ok(Self(key))
     }
 
     /// Borrows the raw 32-byte key material.
@@ -115,56 +129,86 @@ impl KeyringMasterKeyStore {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn run_keyring_op<F, T>(op: F) -> Result<T, VaultError>
+where
+    F: FnOnce() -> Result<T, VaultError> + Send,
+    T: Send,
+{
+    std::thread::scope(|scope| {
+        scope
+            .spawn(op)
+            .join()
+            .map_err(|_| VaultError::KeyStore("OS keychain worker thread panicked".to_owned()))?
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn run_keyring_op<F, T>(op: F) -> Result<T, VaultError>
+where
+    F: FnOnce() -> Result<T, VaultError>,
+{
+    op()
+}
+
 impl MasterKeyStore for KeyringMasterKeyStore {
     fn store_kind(&self) -> KeyStoreKind {
         KeyStoreKind::OsKeychain
     }
 
     fn load_master_key(&self) -> Result<Option<MasterKey>, VaultError> {
-        let entry = self
-            .store
-            .build(&self.service, &self.account, None)
-            .map_err(map_keyring_error)?;
-        match entry.get_secret() {
-            Ok(raw) => {
-                let raw = Zeroizing::new(raw);
-                if raw.len() == MASTER_KEY_LEN {
-                    return Ok(Some(MasterKey::from_slice(&raw)?));
+        run_keyring_op(|| {
+            let entry = self
+                .store
+                .build(&self.service, &self.account, None)
+                .map_err(map_keyring_error)?;
+            match entry.get_secret() {
+                Ok(raw) => {
+                    let raw = Zeroizing::new(raw);
+                    let text = std::str::from_utf8(&raw).map_err(|_| {
+                        VaultError::CorruptVault(
+                            "keychain master key is not valid UTF-8".to_owned(),
+                        )
+                    })?;
+                    let decoded =
+                        Zeroizing::new(BASE64_STANDARD.decode(text.trim()).map_err(|_| {
+                            VaultError::CorruptVault(
+                                "keychain master key is invalid base64".to_owned(),
+                            )
+                        })?);
+                    Ok(Some(MasterKey::from_slice(&decoded)?))
                 }
-                let text = std::str::from_utf8(&raw).map_err(|_| {
-                    VaultError::CorruptVault("keychain master key is not valid UTF-8".to_owned())
-                })?;
-                let decoded =
-                    Zeroizing::new(BASE64_STANDARD.decode(text.trim()).map_err(|_| {
-                        VaultError::CorruptVault("keychain master key is invalid base64".to_owned())
-                    })?);
-                Ok(Some(MasterKey::from_slice(&decoded)?))
+                Err(keyring_core::Error::NoEntry) => Ok(None),
+                Err(err) => Err(map_keyring_error(err)),
             }
-            Err(keyring_core::Error::NoEntry) => Ok(None),
-            Err(err) => Err(map_keyring_error(err)),
-        }
+        })
     }
 
     fn save_master_key(&self, key: &MasterKey) -> Result<(), VaultError> {
-        let entry = self
-            .store
-            .build(&self.service, &self.account, None)
-            .map_err(map_keyring_error)?;
-        let encoded = Zeroizing::new(BASE64_STANDARD.encode(key.expose_bytes()));
-        entry
-            .set_secret(encoded.as_bytes())
-            .map_err(map_keyring_error)
+        run_keyring_op(|| {
+            let entry = self
+                .store
+                .build(&self.service, &self.account, None)
+                .map_err(map_keyring_error)?;
+            let mut encoded = Zeroizing::new(String::with_capacity(44));
+            BASE64_STANDARD.encode_string(key.expose_bytes(), &mut encoded);
+            entry
+                .set_secret(encoded.as_bytes())
+                .map_err(map_keyring_error)
+        })
     }
 
     fn delete_master_key(&self) -> Result<(), VaultError> {
-        let entry = self
-            .store
-            .build(&self.service, &self.account, None)
-            .map_err(map_keyring_error)?;
-        match entry.delete_credential() {
-            Ok(()) | Err(keyring_core::Error::NoEntry) => Ok(()),
-            Err(err) => Err(map_keyring_error(err)),
-        }
+        run_keyring_op(|| {
+            let entry = self
+                .store
+                .build(&self.service, &self.account, None)
+                .map_err(map_keyring_error)?;
+            match entry.delete_credential() {
+                Ok(()) | Err(keyring_core::Error::NoEntry) => Ok(()),
+                Err(err) => Err(map_keyring_error(err)),
+            }
+        })
     }
 }
 
@@ -201,8 +245,10 @@ pub fn os_keyring_store() -> Result<Arc<CredentialStore>, VaultError> {
 
 #[cfg(target_os = "linux")]
 pub fn os_keyring_store() -> Result<Arc<CredentialStore>, VaultError> {
-    let store = zbus_secret_service_keyring_store::Store::new().map_err(map_keyring_error)?;
-    Ok(store)
+    run_keyring_op(|| {
+        let store = zbus_secret_service_keyring_store::Store::new().map_err(map_keyring_error)?;
+        Ok(store)
+    })
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
@@ -436,7 +482,9 @@ impl MasterKeyStore for FileMasterKeyStore {
     }
 
     fn save_master_key(&self, key: &MasterKey) -> Result<(), VaultError> {
-        let encoded = Zeroizing::new(format!("{}\n", BASE64_STANDARD.encode(key.expose_bytes())));
+        let mut encoded = Zeroizing::new(String::with_capacity(45));
+        BASE64_STANDARD.encode_string(key.expose_bytes(), &mut encoded);
+        encoded.push('\n');
         write_atomic(&self.key_file, encoded.as_bytes(), true).map_err(|err| VaultError::Io {
             path: self.key_file.display().to_string(),
             source: err,

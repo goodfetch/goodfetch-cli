@@ -79,17 +79,15 @@ pub fn prepare_recipe_package_files<'a>(
     };
 
     let mut prepared: Vec<SelectedPackageFile<'a>> = Vec::with_capacity(candidates.len());
-    let mut nfc_paths: Vec<String> = Vec::with_capacity(candidates.len());
     for entry in candidates {
         let canonical = validate_portable_path(entry.path)?;
-        nfc_paths.push(canonical.clone());
         prepared.push(SelectedPackageFile {
             path: canonical,
             bytes: entry.bytes,
         });
     }
     prepared.sort_by(|left, right| left.path.as_bytes().cmp(right.path.as_bytes()));
-    check_distinct_portable_paths(&nfc_paths)?;
+    check_distinct_portable_paths(prepared.iter().map(|entry| entry.path.as_str()))?;
     Ok(prepared)
 }
 

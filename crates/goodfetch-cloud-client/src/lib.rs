@@ -49,6 +49,5 @@ pub async fn dispatch(command: CloudCommand, ctx: &CliContext) -> CommandOutcome
     let name = command.command_label();
     let msg = format!("`goodfetch {name}` is not yet implemented in this bootstrap build.");
     print_error(ctx.output, "not_implemented", &msg, ExitCode::General);
-    let _ = serde_json::Value::Null;
     CommandOutcome::with_exit(ExitCode::General)
 }

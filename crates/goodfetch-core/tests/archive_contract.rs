@@ -200,3 +200,63 @@ fn pre_extract_rejects_traversal_absolute_symlinks_and_git_before_writing_anythi
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn extract_archive_to_dir_refuses_preexisting_symlinks_under_destination() {
+    use std::os::unix::fs::symlink;
+
+    let files = [
+        DigestInputFile {
+            path: "clean.txt",
+            bytes: b"safe",
+        },
+        DigestInputFile {
+            path: "sub/target.txt",
+            bytes: b"payload",
+        },
+    ];
+    let archive = write_version_archive(&files, MAX_COMPRESSED_ARCHIVE_BYTES).expect("zip");
+
+    // 1. Pre-existing symlinked intermediate directory under dest must be refused
+    let outside = TempDir::new().expect("outside");
+    let dest_dir_link = TempDir::new().expect("dest dir link");
+    symlink(outside.path(), dest_dir_link.path().join("sub")).expect("symlink dir");
+
+    let err = extract_archive_to_dir(
+        &archive,
+        dest_dir_link.path(),
+        MAX_COMPRESSED_ARCHIVE_BYTES,
+        MAX_UNPACKED_ARCHIVE_BYTES,
+    )
+    .expect_err("symlinked intermediate dir must be refused");
+    assert!(matches!(err, ArchiveError::SymbolicLink { .. }));
+    assert!(
+        !outside.path().join("target.txt").exists(),
+        "must never write through symlinked dir outside destination"
+    );
+    assert!(
+        !dest_dir_link.path().join("clean.txt").exists(),
+        "must reject before writing earlier entries"
+    );
+
+    // 2. Pre-existing symlinked target file under dest must be refused
+    let outside_file = outside.path().join("victim.txt");
+    std::fs::write(&outside_file, b"untouched").expect("write victim");
+    let dest_file_link = TempDir::new().expect("dest file link");
+    std::fs::create_dir_all(dest_file_link.path().join("sub")).expect("mkdir sub");
+    symlink(&outside_file, dest_file_link.path().join("sub/target.txt")).expect("symlink file");
+
+    let err = extract_archive_to_dir(
+        &archive,
+        dest_file_link.path(),
+        MAX_COMPRESSED_ARCHIVE_BYTES,
+        MAX_UNPACKED_ARCHIVE_BYTES,
+    )
+    .expect_err("symlinked target file must be refused");
+    assert!(matches!(err, ArchiveError::SymbolicLink { .. }));
+    assert_eq!(
+        std::fs::read(&outside_file).expect("read victim"),
+        b"untouched"
+    );
+}

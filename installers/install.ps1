@@ -15,6 +15,11 @@ $InstallDir = if ($env:GOODFETCH_INSTALL_DIR) {
     Join-Path $env:LOCALAPPDATA 'goodfetch\bin'
 }
 
+$VersionRegex = '\Av?[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.+-]*)?\z'
+if ($Version -ne 'latest' -and $Version -notmatch $VersionRegex) {
+    throw "Invalid GOODFETCH_VERSION '$Version': expected 'latest' or a semantic version tag (for example v0.1.0)"
+}
+
 if ($env:GOODFETCH_INSTALL_BASE_URL) {
     $DownloadBase = $env:GOODFETCH_INSTALL_BASE_URL.TrimEnd('/')
 } elseif ($Version -eq 'latest') {
@@ -61,6 +66,10 @@ function Resolve-ConfigDir {
 
 $TempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("goodfetch-install-" + [System.Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $TempDir -Force | Out-Null
+$StagedExe = $null
+$ReceiptTmp = $null
+$TelemTmp = $null
+$Utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 
 try {
     $SumsPath = Join-Path $TempDir 'SHA256SUMS.txt'
@@ -90,13 +99,17 @@ try {
     $TargetExe = Join-Path $InstallDir 'goodfetch.exe'
     Copy-Item -LiteralPath $ExtractedExe -Destination $StagedExe -Force
     Move-Item -LiteralPath $StagedExe -Destination $TargetExe -Force
+    $StagedExe = $null
 
-    $ReportedVersion = $Version
+    $ReportedVersion = if ($Version.StartsWith('v')) { $Version.Substring(1) } else { $Version }
     try {
         $verOut = (& $TargetExe --version 2>$null)
         if ($verOut) {
-            $tokens = ($verOut -split '\s+')
-            $ReportedVersion = $tokens[$tokens.Length - 1]
+            $tokens = (($verOut | Out-String).Trim() -split '\s+')
+            $candidate = $tokens[$tokens.Length - 1]
+            if ($candidate -match $VersionRegex) {
+                $ReportedVersion = if ($candidate.StartsWith('v')) { $candidate.Substring(1) } else { $candidate }
+            }
         }
     } catch {
         # Keep requested version label if execution is restricted
@@ -109,8 +122,9 @@ try {
         version = $ReportedVersion
     } | ConvertTo-Json
     $ReceiptTmp = Join-Path $ConfigDir (".install.json.tmp." + $PID)
-    Set-Content -LiteralPath $ReceiptTmp -Value $ReceiptObj -Encoding UTF8
+    [System.IO.File]::WriteAllText($ReceiptTmp, $ReceiptObj + "`n", $Utf8NoBom)
     Move-Item -LiteralPath $ReceiptTmp -Destination (Join-Path $ConfigDir 'install.json') -Force
+    $ReceiptTmp = $null
 
     if ($env:GOODFETCH_TELEMETRY_MODE -in @('opt-in', 'opt-out')) {
         $TelemetryPath = Join-Path $ConfigDir 'telemetry.json'
@@ -123,13 +137,23 @@ try {
                 notice_shown          = $false
             } | ConvertTo-Json
             $TelemTmp = Join-Path $ConfigDir (".telemetry.json.tmp." + $PID)
-            Set-Content -LiteralPath $TelemTmp -Value $TelemetryObj -Encoding UTF8
+            [System.IO.File]::WriteAllText($TelemTmp, $TelemetryObj + "`n", $Utf8NoBom)
             Move-Item -LiteralPath $TelemTmp -Destination $TelemetryPath -Force
+            $TelemTmp = $null
         }
     }
 
     Write-Output "Installed goodfetch ($ReportedVersion) to $TargetExe"
 } finally {
+    if ($StagedExe -and (Test-Path -LiteralPath $StagedExe)) {
+        Remove-Item -LiteralPath $StagedExe -Force
+    }
+    if ($ReceiptTmp -and (Test-Path -LiteralPath $ReceiptTmp)) {
+        Remove-Item -LiteralPath $ReceiptTmp -Force
+    }
+    if ($TelemTmp -and (Test-Path -LiteralPath $TelemTmp)) {
+        Remove-Item -LiteralPath $TelemTmp -Force
+    }
     if (Test-Path -LiteralPath $TempDir) {
         Remove-Item -LiteralPath $TempDir -Recurse -Force
     }

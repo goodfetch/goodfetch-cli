@@ -4,7 +4,8 @@ pub mod regions;
 
 use std::env;
 use std::fs;
-use std::io::{self, BufRead, IsTerminal, Write};
+use std::io::{self, BufRead, IsTerminal, Read, Write};
+use std::process;
 use std::time::Duration;
 
 use clap::{Args, Subcommand};
@@ -38,6 +39,7 @@ pub const TELEMETRY_MODE_ENV: &str = "GOODFETCH_TELEMETRY_MODE";
 
 const INSTALL_ID_ROTATION_DAYS: i64 = 30;
 const COLLECTOR_TIMEOUT: Duration = Duration::from_millis(750);
+const PLACEHOLDER_INSTALL_ID: &str = "00000000-0000-4000-8000-000000000000";
 
 /// Strict list of event field names allowed to leave the machine.
 pub const ALLOW_LISTED_FIELDS: [&str; 11] = [
@@ -161,12 +163,19 @@ impl TelemetryState {
             }
         };
 
-        let mut state: Self = match serde_json::from_slice(&raw) {
+        let trimmed = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&raw);
+        let mut state: Self = match serde_json::from_slice(trimmed) {
             Ok(parsed) => parsed,
-            Err(_) => Self::fresh(now),
+            Err(_) => {
+                // Fail closed on corrupt telemetry.json without overwriting user files.
+                return Ok(Self {
+                    consent: ConsentState::Disabled,
+                    ..Self::fresh(now)
+                });
+            }
         };
 
-        if (now - state.install_id_rotated_at).whole_days() >= INSTALL_ID_ROTATION_DAYS {
+        if needs_install_id_rotation(&state, now) {
             state.install_id = Uuid::new_v4().to_string();
             state.install_id_rotated_at = now;
             let _ = state.save(paths);
@@ -254,6 +263,18 @@ impl TelemetryEnv {
             return Some(EffectivePolicy::LogOnly);
         }
         None
+    }
+}
+
+fn needs_install_id_rotation(state: &TelemetryState, now: OffsetDateTime) -> bool {
+    if state.install_id == PLACEHOLDER_INSTALL_ID {
+        return true;
+    }
+    match Uuid::parse_str(&state.install_id) {
+        Ok(parsed) if !parsed.is_nil() => {
+            (now - state.install_id_rotated_at).whole_days() >= INSTALL_ID_ROTATION_DAYS
+        }
+        _ => true,
     }
 }
 
@@ -365,6 +386,17 @@ pub fn prepare_session<R: BufRead, W: Write>(
     stderr: &mut W,
 ) -> Result<SessionDecision, TelemetryError> {
     let mut state = TelemetryState::load_or_init(paths)?;
+    let resolved_region = resolve_region_mode(&state, env);
+
+    if let Some(overridden) = env.env_override() {
+        return Ok(SessionDecision {
+            policy: overridden,
+            install_id: state.install_id,
+            region_mode: resolved_region,
+            consent: state.consent,
+        });
+    }
+
     if state.region_mode.is_none()
         && let Some(hint) = env.region_mode_hint
     {
@@ -372,19 +404,10 @@ pub fn prepare_session<R: BufRead, W: Write>(
         state.save(paths)?;
     }
 
-    if let Some(overridden) = env.env_override() {
-        return Ok(SessionDecision {
-            policy: overridden,
-            install_id: state.install_id,
-            region_mode: state.region_mode,
-            consent: state.consent,
-        });
-    }
-
     let policy = match state.consent {
         ConsentState::Enabled => EffectivePolicy::Enabled,
         ConsentState::Disabled => EffectivePolicy::Disabled,
-        ConsentState::Unset => match state.region_mode {
+        ConsentState::Unset => match resolve_region_mode(&state, env) {
             Some(TelemetryMode::OptOut) => {
                 if !state.notice_shown {
                     let _ = writeln!(
@@ -423,10 +446,11 @@ pub fn prepare_session<R: BufRead, W: Write>(
         },
     };
 
+    let region_mode = resolve_region_mode(&state, env);
     Ok(SessionDecision {
         policy,
         install_id: state.install_id,
-        region_mode: state.region_mode,
+        region_mode,
         consent: state.consent,
     })
 }
@@ -460,21 +484,41 @@ pub struct CommandMetrics {
     pub duration_ms: u64,
 }
 
+fn is_valid_boolean_flag(flag: &str) -> bool {
+    if let Some(long) = flag.strip_prefix("--") {
+        let mut bytes = long.bytes();
+        let Some(first) = bytes.next() else {
+            return false;
+        };
+        if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+            return false;
+        }
+        return bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    }
+    if let Some(short) = flag.strip_prefix('-') {
+        let bytes = short.as_bytes();
+        return bytes.len() == 1 && bytes[0].is_ascii_alphabetic();
+    }
+    false
+}
+
 impl TelemetryEvent {
-    /// Builds a strictly allow-listed event normalizing flag names (sorted, deduplicated, names only).
+    /// Builds a strictly allow-listed event normalizing flag names (sorted, deduplicated,
+    /// allow-listed boolean flag syntax only: `^--[a-z0-9][a-z0-9-]*$` or `^-[A-Za-z]$`).
     pub fn from_metrics(
         cli_version: impl Into<String>,
         metrics: CommandMetrics,
         env: &TelemetryEnv,
         install_id: String,
     ) -> Self {
-        let mut flags = metrics.flags;
-        flags.retain(|flag| flag.starts_with('-'));
-        for flag in &mut flags {
-            if let Some((name, _)) = flag.split_once('=') {
-                *flag = name.to_owned();
-            }
-        }
+        let mut flags: Vec<String> = metrics
+            .flags
+            .into_iter()
+            .filter_map(|flag| {
+                let name = flag.split_once('=').map_or(flag.as_str(), |(k, _)| k);
+                is_valid_boolean_flag(name).then(|| name.to_owned())
+            })
+            .collect();
         flags.sort();
         flags.dedup();
 
@@ -494,6 +538,95 @@ impl TelemetryEvent {
     }
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+struct DetachedTelemetryPayload {
+    endpoint: String,
+    event: TelemetryEvent,
+}
+
+/// Writes the exact allow-listed JSON event line synchronously to `stderr_sink`.
+pub fn write_log_event<W: Write>(event: &TelemetryEvent, stderr_sink: &mut W) {
+    if let Ok(line) = serde_json::to_string(event) {
+        let _ = writeln!(stderr_sink, "{line}");
+        let _ = stderr_sink.flush();
+    }
+}
+
+/// Sends a single telemetry event to `endpoint` with a bounded timeout, silently dropping errors.
+pub async fn send_event_http(event: &TelemetryEvent, endpoint: &str) {
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(COLLECTOR_TIMEOUT)
+        .user_agent(format!("goodfetch-cli/{}", event.cli_version))
+        .build()
+    else {
+        return;
+    };
+    let _ = client.post(endpoint).json(event).send().await;
+}
+
+/// Dispatches a telemetry event without blocking CLI exit or holding stderr locks across `.await`.
+/// - `Disabled`: no-op.
+/// - `LogOnly`: writes the exact allow-listed JSON payload to `stderr` synchronously.
+/// - `Enabled`: spawns a detached `current_exe() <sender_subcommand>` process with `stdin` pipe
+///   and null `stdout`/`stderr`, writing the payload and returning immediately.
+pub fn dispatch_event_nonblocking(
+    policy: EffectivePolicy,
+    event: &TelemetryEvent,
+    endpoint: &str,
+    sender_subcommand: &str,
+) {
+    match policy {
+        EffectivePolicy::Disabled => {}
+        EffectivePolicy::LogOnly => {
+            let stderr = io::stderr();
+            let mut err_lock = stderr.lock();
+            write_log_event(event, &mut err_lock);
+        }
+        EffectivePolicy::Enabled => {
+            let Ok(exe) = env::current_exe() else {
+                return;
+            };
+            let Ok(payload) = serde_json::to_vec(&DetachedTelemetryPayload {
+                endpoint: endpoint.to_owned(),
+                event: event.clone(),
+            }) else {
+                return;
+            };
+            let Ok(mut child) = process::Command::new(exe)
+                .arg(sender_subcommand)
+                .stdin(process::Stdio::piped())
+                .stdout(process::Stdio::null())
+                .stderr(process::Stdio::null())
+                .spawn()
+            else {
+                return;
+            };
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(&payload);
+            }
+            // Drop `child` intentionally without waiting so CLI exit never stalls on network I/O.
+        }
+    }
+}
+
+/// Executes the detached background sender subcommand by reading a bounded JSON payload from
+/// `stdin` and delivering it with [`send_event_http`].
+pub async fn run_detached_sender_from_stdin() {
+    const MAX_DETACHED_PAYLOAD_BYTES: u64 = 16 * 1024;
+    let mut raw = Vec::new();
+    if io::stdin()
+        .take(MAX_DETACHED_PAYLOAD_BYTES)
+        .read_to_end(&mut raw)
+        .is_err()
+    {
+        return;
+    }
+    let Ok(payload) = serde_json::from_slice::<DetachedTelemetryPayload>(&raw) else {
+        return;
+    };
+    send_event_http(&payload.event, &payload.endpoint).await;
+}
+
 /// Emits or logs a telemetry event according to `policy`.
 /// - `Disabled`: no-op (zero I/O, zero network).
 /// - `LogOnly`: writes the exact allow-listed JSON payload to `stderr_sink` without sending.
@@ -507,22 +640,8 @@ pub async fn emit_event<W: Write>(
 ) {
     match policy {
         EffectivePolicy::Disabled => {}
-        EffectivePolicy::LogOnly => {
-            if let Ok(line) = serde_json::to_string(event) {
-                let _ = writeln!(stderr_sink, "{line}");
-                let _ = stderr_sink.flush();
-            }
-        }
-        EffectivePolicy::Enabled => {
-            let Ok(client) = reqwest::Client::builder()
-                .timeout(COLLECTOR_TIMEOUT)
-                .user_agent(format!("goodfetch-cli/{}", event.cli_version))
-                .build()
-            else {
-                return;
-            };
-            let _ = client.post(endpoint).json(event).send().await;
-        }
+        EffectivePolicy::LogOnly => write_log_event(event, stderr_sink),
+        EffectivePolicy::Enabled => send_event_http(event, endpoint).await,
     }
 }
 
@@ -592,6 +711,10 @@ pub fn dispatch_telemetry(args: TelemetryArgs, ctx: &CliContext) -> CommandOutco
     }
 }
 
+fn resolve_region_mode(state: &TelemetryState, env: &TelemetryEnv) -> Option<TelemetryMode> {
+    state.region_mode.or(env.region_mode_hint)
+}
+
 fn effective_without_prompt(state: &TelemetryState, env: &TelemetryEnv) -> EffectivePolicy {
     if let Some(overridden) = env.env_override() {
         return overridden;
@@ -599,7 +722,7 @@ fn effective_without_prompt(state: &TelemetryState, env: &TelemetryEnv) -> Effec
     match state.consent {
         ConsentState::Enabled => EffectivePolicy::Enabled,
         ConsentState::Disabled => EffectivePolicy::Disabled,
-        ConsentState::Unset => match state.region_mode {
+        ConsentState::Unset => match resolve_region_mode(state, env) {
             Some(TelemetryMode::OptOut) => EffectivePolicy::Enabled,
             Some(TelemetryMode::OptIn) | None => EffectivePolicy::Disabled,
         },
@@ -608,17 +731,16 @@ fn effective_without_prompt(state: &TelemetryState, env: &TelemetryEnv) -> Effec
 
 fn run_status(ctx: &CliContext, env: &TelemetryEnv) -> Result<CommandOutcome, TelemetryError> {
     let state = TelemetryState::load_or_init(&ctx.paths)?;
+    let region_mode = resolve_region_mode(&state, env);
     let effective = effective_without_prompt(&state, env);
-    let region_label = state
-        .region_mode
-        .map_or("unknown (defaults to opt-in)", TelemetryMode::as_str);
+    let region_label = region_mode.map_or("unknown (defaults to opt-in)", TelemetryMode::as_str);
 
     match ctx.output {
         OutputMode::Json => {
             let payload = TelemetryStatusOutput {
                 effective: effective.as_str(),
                 consent: state.consent.as_str(),
-                region_mode: state.region_mode.map_or("unknown", TelemetryMode::as_str),
+                region_mode: region_mode.map_or("unknown", TelemetryMode::as_str),
                 do_not_track: env.do_not_track,
                 env_override: env.goodfetch_telemetry.as_deref(),
                 install_id: &state.install_id,

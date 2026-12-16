@@ -1,5 +1,7 @@
+use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::hash::Hash;
 use std::io;
 use std::path::Path;
 
@@ -9,6 +11,7 @@ use crate::digest::DigestInputFile;
 
 /// The ignore file read for Recipe packages (`.gitignore` is completely ignored).
 pub const RECIPE_IGNORE_FILE: &str = ".goodfetchignore";
+const RECIPE_IGNORE_SUFFIX: &str = "/.goodfetchignore";
 
 /// Patterns a Recipe package always leaves out. No `!` negation rule in `.goodfetchignore`
 /// may un-ignore any of these entries.
@@ -375,7 +378,17 @@ fn parse_ignore_line(raw_line: &str) -> Option<IgnoreRule> {
 }
 
 fn parse_ignore_text(text: &str) -> Vec<IgnoreRule> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     text.split('\n').filter_map(parse_ignore_line).collect()
+}
+
+fn parse_ignore_bytes(bytes: &[u8]) -> Vec<IgnoreRule> {
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    bytes
+        .split(|&b| b == b'\n')
+        .filter_map(|line| std::str::from_utf8(line).ok())
+        .filter_map(parse_ignore_line)
+        .collect()
 }
 
 fn always_ignored_rules() -> Vec<IgnoreRule> {
@@ -402,7 +415,7 @@ fn rule_matches(rule: &IgnoreRule, rel_path: &str, is_dir: bool) -> bool {
 }
 
 fn matches_always_ignored(rules: &[IgnoreRule], path: &str, is_dir: bool) -> bool {
-    rules.iter().any(|rule| rule_matches(rule, path, is_dir))
+    is_git_metadata_path(path) || rules.iter().any(|rule| rule_matches(rule, path, is_dir))
 }
 
 fn ancestor_dirs_of(path: &str) -> Vec<&str> {
@@ -432,32 +445,11 @@ fn is_basic_package_path(path: &str) -> bool {
         .all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
-fn evaluate_rules_owned(
+fn evaluate_rules<K: Eq + Hash + Borrow<str>>(
     path: &str,
     is_dir: bool,
     rule_dirs: &[&str],
-    rules_by_dir: &HashMap<String, Vec<IgnoreRule>>,
-) -> bool {
-    let mut ignored = false;
-    for &base_dir in rule_dirs {
-        let Some(rules) = rules_by_dir.get(base_dir) else {
-            continue;
-        };
-        let rel = relative_to_dir(path, base_dir);
-        for rule in rules {
-            if rule_matches(rule, rel, is_dir) {
-                ignored = !rule.negated;
-            }
-        }
-    }
-    ignored
-}
-
-fn evaluate_rules(
-    path: &str,
-    is_dir: bool,
-    rule_dirs: &[&str],
-    rules_by_dir: &HashMap<&str, Vec<IgnoreRule>>,
+    rules_by_dir: &HashMap<K, Vec<IgnoreRule>>,
 ) -> bool {
     let mut ignored = false;
     for &base_dir in rule_dirs {
@@ -515,16 +507,13 @@ pub fn select_recipe_package_files<'a>(files: &[DigestInputFile<'a>]) -> Vec<Dig
 
     for entry in files {
         if entry.path == RECIPE_IGNORE_FILE {
-            if let Ok(text) = std::str::from_utf8(entry.bytes) {
-                ignore_rules_by_dir.insert("", parse_ignore_text(text));
-            }
+            ignore_rules_by_dir.insert("", parse_ignore_bytes(entry.bytes));
             continue;
         }
-        if let Some(prefix) = entry.path.strip_suffix(&format!("/{RECIPE_IGNORE_FILE}"))
+        if let Some(prefix) = entry.path.strip_suffix(RECIPE_IGNORE_SUFFIX)
             && is_basic_package_path(entry.path)
-            && let Ok(text) = std::str::from_utf8(entry.bytes)
         {
-            ignore_rules_by_dir.insert(prefix, parse_ignore_text(text));
+            ignore_rules_by_dir.insert(prefix, parse_ignore_bytes(entry.bytes));
         }
     }
 
@@ -599,13 +588,15 @@ fn walk_dir_recursive(
     if let Ok(meta) = fs::symlink_metadata(&ignore_file_path)
         && meta.file_type().is_file()
     {
+        let ignore_rel_path = join_rel(rel_dir, RECIPE_IGNORE_FILE);
         let raw = fs::read(&ignore_file_path).map_err(|source| WalkError::Io {
-            path: join_rel(rel_dir, RECIPE_IGNORE_FILE),
+            path: ignore_rel_path.clone(),
             source,
         })?;
-        if let Ok(text) = std::str::from_utf8(&raw) {
-            rules_by_dir.insert(rel_dir.to_owned(), parse_ignore_text(text));
-        }
+        let text = std::str::from_utf8(&raw).map_err(|_| WalkError::InvalidUtf8 {
+            path: ignore_rel_path,
+        })?;
+        rules_by_dir.insert(rel_dir.to_owned(), parse_ignore_text(text));
     }
 
     let read_dir = fs::read_dir(dir_on_disk).map_err(|source| WalkError::Io {
@@ -646,15 +637,14 @@ fn walk_dir_recursive(
         };
         let rel_path = join_rel(rel_dir, name);
         let full_path = entry.path();
-        let meta = fs::symlink_metadata(&full_path).map_err(|source| WalkError::Io {
+        let file_type = entry.file_type().map_err(|source| WalkError::Io {
             path: rel_path.clone(),
             source,
         })?;
-        let file_type = meta.file_type();
 
         if file_type.is_dir() {
             if matches_always_ignored(always_rules, &rel_path, true)
-                || evaluate_rules_owned(&rel_path, true, &rule_dirs, rules_by_dir)
+                || evaluate_rules(&rel_path, true, &rule_dirs, rules_by_dir)
             {
                 continue;
             }
@@ -664,15 +654,15 @@ fn walk_dir_recursive(
             // (e.g. an ignored `.env` symlink) don't block packages while any unignored symlink fails.
             let ignored = matches_always_ignored(always_rules, &rel_path, false)
                 || matches_always_ignored(always_rules, &rel_path, true)
-                || evaluate_rules_owned(&rel_path, false, &rule_dirs, rules_by_dir)
-                || evaluate_rules_owned(&rel_path, true, &rule_dirs, rules_by_dir);
+                || evaluate_rules(&rel_path, false, &rule_dirs, rules_by_dir)
+                || evaluate_rules(&rel_path, true, &rule_dirs, rules_by_dir);
             if ignored {
                 continue;
             }
             return Err(WalkError::SymbolicLink { path: rel_path });
         } else if file_type.is_file() {
             if matches_always_ignored(always_rules, &rel_path, false)
-                || evaluate_rules_owned(&rel_path, false, &rule_dirs, rules_by_dir)
+                || evaluate_rules(&rel_path, false, &rule_dirs, rules_by_dir)
             {
                 continue;
             }

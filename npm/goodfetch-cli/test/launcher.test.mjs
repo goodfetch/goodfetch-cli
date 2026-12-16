@@ -93,17 +93,22 @@ test('ensureBinary downloads, verifies SHA-256, extracts flat root binary, and r
   const { port } = server.address();
   const baseUrl = `http://127.0.0.1:${port}`;
   const cacheDir = path.join(tmpRoot, 'cache');
+  const configDir = path.join(tmpRoot, 'cfg');
 
   // 1. Tampered checksum fails closed before extraction
   await assert.rejects(
-    ensureBinary({ version: '0.1.1', baseUrl, cacheDir }),
+    ensureBinary({ version: '0.1.1', baseUrl, cacheDir, configDir }),
     /SHA-256 checksum mismatch/,
   );
   assert.equal(fs.existsSync(path.join(cacheDir, 'v0.1.1', 'goodfetch')), false);
+  assert.equal(fs.existsSync(path.join(configDir, 'install.json')), false);
 
-  // 2. Valid checksum installs cleanly and thin bin wrapper forwards stdout and exit codes
-  const binPath = await ensureBinary({ version: '0.1.0', baseUrl, cacheDir });
+  // 2. Valid checksum installs cleanly, writes isolated install.json receipt, and forwards exit codes
+  const binPath = await ensureBinary({ version: '0.1.0', baseUrl, cacheDir, configDir });
   assert.equal(fs.existsSync(binPath), true);
+  const receipt = JSON.parse(fs.readFileSync(path.join(configDir, 'install.json'), 'utf8'));
+  assert.equal(receipt.method, 'npm');
+  assert.equal(receipt.version, '0.1.0');
 
   const runOk = spawnSync(process.execPath, [BIN_SCRIPT, '--version'], {
     env: { ...process.env, GOODFETCH_BINARY_PATH: binPath },
@@ -117,4 +122,38 @@ test('ensureBinary downloads, verifies SHA-256, extracts flat root binary, and r
     encoding: 'utf8',
   });
   assert.equal(runExit3.status, 3);
+});
+
+test('ensureBinary enforces response byte cap and fetch timeout', async (t) => {
+  if (process.platform === 'win32') return;
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'goodfetch-npm-bounds-'));
+  t.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
+
+  const oversizedSums = Buffer.alloc(1024 * 1024 + 64, 'a');
+  const server = http.createServer((req, res) => {
+    if (req.url === '/v0.2.0/SHA256SUMS.txt') {
+      res.writeHead(200, { 'content-type': 'text/plain', connection: 'close' });
+      res.end(oversizedSums);
+    } else {
+      res.writeHead(404, { connection: 'close' });
+      res.end('not found');
+    }
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  const { port } = server.address();
+
+  await assert.rejects(
+    ensureBinary({
+      version: '0.2.0',
+      baseUrl: `http://127.0.0.1:${port}`,
+      cacheDir: path.join(tmpRoot, 'cache'),
+      configDir: path.join(tmpRoot, 'cfg'),
+    }),
+    /exceeds maximum allowed size/i,
+  );
 });

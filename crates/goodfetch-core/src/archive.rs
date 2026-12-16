@@ -144,10 +144,28 @@ fn check_raw_entry_bounds(raw_name: &str) -> Result<(), ArchiveError> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ZipCompressionMethod {
+    Stored,
+    Deflated,
+}
+
+impl ZipCompressionMethod {
+    fn from_raw(raw: u16, path: &str) -> Result<Self, ArchiveError> {
+        match raw {
+            METHOD_STORED => Ok(Self::Stored),
+            METHOD_DEFLATED => Ok(Self::Deflated),
+            method => Err(ArchiveError::UnsupportedCompression {
+                path: path.to_owned(),
+                method,
+            }),
+        }
+    }
+}
+
 struct CentralEntry {
-    raw_name: String,
-    flags: u16,
-    method: u16,
+    canonical_path: String,
+    method: ZipCompressionMethod,
     crc: u32,
     compressed_size: usize,
     uncompressed_size: usize,
@@ -171,7 +189,6 @@ pub fn write_version_archive(
     }
 
     let mut validated: Vec<(String, &[u8])> = Vec::with_capacity(files.len());
-    let mut normalized_paths = Vec::with_capacity(files.len());
     let mut unpacked_total: u64 = 0;
     for file in files {
         let canonical = validate_portable_path(file.path)?;
@@ -186,16 +203,16 @@ pub fn write_version_archive(
                 limit_bytes: MAX_UNPACKED_ARCHIVE_BYTES,
             });
         }
-        normalized_paths.push(canonical.clone());
         validated.push((canonical, file.bytes));
     }
-    check_distinct_portable_paths(&normalized_paths)?;
+    check_distinct_portable_paths(validated.iter().map(|(path, _)| path.as_str()))?;
     validated.sort_by(|left, right| left.0.as_bytes().cmp(right.0.as_bytes()));
 
     struct PreparedEntry {
         name: Vec<u8>,
+        name_len: u16,
         crc: u32,
-        packed: Vec<u8>,
+        packed_len: u32,
         uncompressed_size: u32,
         local_offset: u32,
     }
@@ -239,8 +256,9 @@ pub fn write_version_archive(
 
         prepared.push(PreparedEntry {
             name: full_name,
+            name_len,
             crc,
-            packed,
+            packed_len,
             uncompressed_size,
             local_offset,
         });
@@ -251,8 +269,6 @@ pub fn write_version_archive(
         limit_bytes: max_compressed_bytes,
     })?;
     for entry in &prepared {
-        let name_len = u16::try_from(entry.name.len()).unwrap_or(0);
-        let packed_len = u32::try_from(entry.packed.len()).unwrap_or(0);
         out.extend_from_slice(&CENTRAL_HEADER_SIG.to_le_bytes());
         out.extend_from_slice(&VERSION_MADE_BY_UNIX.to_le_bytes());
         out.extend_from_slice(&VERSION_NEEDED_DEFLATED.to_le_bytes());
@@ -261,9 +277,9 @@ pub fn write_version_archive(
         out.extend_from_slice(&DOS_TIME_00_00.to_le_bytes());
         out.extend_from_slice(&DOS_DATE_1980_01_01.to_le_bytes());
         out.extend_from_slice(&entry.crc.to_le_bytes());
-        out.extend_from_slice(&packed_len.to_le_bytes());
+        out.extend_from_slice(&entry.packed_len.to_le_bytes());
         out.extend_from_slice(&entry.uncompressed_size.to_le_bytes());
-        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(&entry.name_len.to_le_bytes());
         out.extend_from_slice(&0_u16.to_le_bytes());
         out.extend_from_slice(&0_u16.to_le_bytes());
         out.extend_from_slice(&0_u16.to_le_bytes());
@@ -433,10 +449,18 @@ pub fn read_version_archive(
             continue;
         }
 
-        let canonical = validate_portable_path(&raw_name)?;
-        if is_git_metadata_path(&canonical) {
-            return Err(ArchiveError::ForbiddenGitPath { path: canonical });
+        let canonical_path = validate_portable_path(&raw_name)?;
+        if is_git_metadata_path(&canonical_path) {
+            return Err(ArchiveError::ForbiddenGitPath {
+                path: canonical_path,
+            });
         }
+        if (flags & FLAG_ENCRYPTED) != 0 {
+            return Err(ArchiveError::Encrypted {
+                path: canonical_path,
+            });
+        }
+        let method = ZipCompressionMethod::from_raw(method, &canonical_path)?;
 
         let compressed_size = usize::try_from(compressed_size_u32)
             .map_err(|_| ArchiveError::NotAnArchive("compressed size overflow".to_owned()))?;
@@ -446,8 +470,7 @@ pub fn read_version_archive(
             .map_err(|_| ArchiveError::NotAnArchive("local offset overflow".to_owned()))?;
 
         entries.push(CentralEntry {
-            raw_name,
-            flags,
+            canonical_path,
             method,
             crc,
             compressed_size,
@@ -463,11 +486,8 @@ pub fn read_version_archive(
         });
     }
 
-    let mut normalized_paths = Vec::with_capacity(entries.len());
     let mut claimed_total_bytes: u64 = 0;
     for entry in &entries {
-        let canonical = validate_portable_path(&entry.raw_name)?;
-        normalized_paths.push(canonical);
         let declared = u64::try_from(entry.uncompressed_size).unwrap_or(u64::MAX);
         claimed_total_bytes = claimed_total_bytes.saturating_add(declared);
         if claimed_total_bytes > max_unpacked_bytes {
@@ -477,20 +497,12 @@ pub fn read_version_archive(
             });
         }
     }
-    check_distinct_portable_paths(&normalized_paths)?;
+    check_distinct_portable_paths(entries.iter().map(|entry| entry.canonical_path.as_str()))?;
 
     let mut unpacked_total: u64 = 0;
     let mut files = Vec::with_capacity(entries.len());
-    for (entry, path) in entries.into_iter().zip(normalized_paths) {
-        if (entry.flags & FLAG_ENCRYPTED) != 0 {
-            return Err(ArchiveError::Encrypted { path });
-        }
-        if entry.method != METHOD_STORED && entry.method != METHOD_DEFLATED {
-            return Err(ArchiveError::UnsupportedCompression {
-                path,
-                method: entry.method,
-            });
-        }
+    for entry in entries {
+        let path = entry.canonical_path;
 
         if entry
             .local_offset
@@ -533,7 +545,7 @@ pub fn read_version_archive(
         let remaining_cap = usize::try_from(remaining_u64).unwrap_or(usize::MAX);
 
         let unpacked: Vec<u8> = match entry.method {
-            METHOD_STORED => {
+            ZipCompressionMethod::Stored => {
                 if packed.len() > remaining_cap {
                     return Err(ArchiveError::TooLarge {
                         size_bytes: unpacked_total
@@ -549,7 +561,7 @@ pub fn read_version_archive(
                 }
                 packed.to_vec()
             }
-            METHOD_DEFLATED => {
+            ZipCompressionMethod::Deflated => {
                 let bound = remaining_cap.min(entry.uncompressed_size);
                 match decompress_to_vec_with_limit(packed, bound) {
                     Ok(data) => data,
@@ -582,7 +594,6 @@ pub fn read_version_archive(
                     }
                 }
             }
-            _ => unreachable!(),
         };
 
         if unpacked.len() != entry.uncompressed_size {
@@ -617,7 +628,7 @@ pub fn read_version_archive(
 }
 
 /// Validates an entire ZIP archive BEFORE writing any byte to disk, then extracts all files
-/// preserving exact bytes into `dest`.
+/// preserving exact bytes into `dest`. Refuses any pre-existing symlink under `dest`.
 pub fn extract_archive_to_dir(
     archive: &[u8],
     dest: &Path,
@@ -625,6 +636,38 @@ pub fn extract_archive_to_dir(
     max_unpacked_bytes: u64,
 ) -> Result<Vec<String>, ArchiveError> {
     let files = read_version_archive(archive, max_compressed_bytes, max_unpacked_bytes)?;
+
+    if let Ok(meta) = fs::symlink_metadata(dest)
+        && meta.file_type().is_symlink()
+    {
+        return Err(ArchiveError::SymbolicLink {
+            path: dest.display().to_string(),
+        });
+    }
+
+    // Pre-scan every path component under `dest` before creating directories or writing bytes.
+    for file in &files {
+        let mut cursor = dest.to_path_buf();
+        for segment in file.path.split('/') {
+            cursor.push(segment);
+            match fs::symlink_metadata(&cursor) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(ArchiveError::SymbolicLink {
+                        path: file.path.clone(),
+                    });
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => break,
+                Err(source) => {
+                    return Err(ArchiveError::Io {
+                        path: file.path.clone(),
+                        source,
+                    });
+                }
+            }
+        }
+    }
+
     fs::create_dir_all(dest).map_err(|source| ArchiveError::Io {
         path: dest.display().to_string(),
         source,
@@ -632,15 +675,50 @@ pub fn extract_archive_to_dir(
 
     let mut written = Vec::with_capacity(files.len());
     for file in files {
+        let segments: Vec<&str> = file.path.split('/').collect();
         let mut target = dest.to_path_buf();
-        for segment in file.path.split('/') {
-            target.push(segment);
+        for &dir_segment in &segments[..segments.len().saturating_sub(1)] {
+            target.push(dir_segment);
+            match fs::symlink_metadata(&target) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(ArchiveError::SymbolicLink {
+                        path: file.path.clone(),
+                    });
+                }
+                Ok(meta) if !meta.file_type().is_dir() => {
+                    return Err(ArchiveError::Io {
+                        path: file.path.clone(),
+                        source: io::Error::new(
+                            io::ErrorKind::AlreadyExists,
+                            "non-directory path conflicts with archive directory",
+                        ),
+                    });
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    fs::create_dir(&target).map_err(|source| ArchiveError::Io {
+                        path: file.path.clone(),
+                        source,
+                    })?;
+                }
+                Err(source) => {
+                    return Err(ArchiveError::Io {
+                        path: file.path.clone(),
+                        source,
+                    });
+                }
+            }
         }
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent).map_err(|source| ArchiveError::Io {
+
+        if let Some(&file_segment) = segments.last() {
+            target.push(file_segment);
+        }
+        if let Ok(meta) = fs::symlink_metadata(&target)
+            && meta.file_type().is_symlink()
+        {
+            return Err(ArchiveError::SymbolicLink {
                 path: file.path.clone(),
-                source,
-            })?;
+            });
         }
         fs::write(&target, &file.bytes).map_err(|source| ArchiveError::Io {
             path: file.path.clone(),

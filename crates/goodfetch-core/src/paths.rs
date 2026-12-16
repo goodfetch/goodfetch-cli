@@ -219,13 +219,53 @@ fn replace_file(src: &Path, dst: &Path) -> io::Result<()> {
                 io::ErrorKind::AlreadyExists | io::ErrorKind::PermissionDenied
             ) =>
         {
-            if dst.exists() {
-                fs::remove_file(dst)?;
+            const RETRY_DELAYS_MS: [u64; 4] = [10, 25, 50, 100];
+            let mut last_err = err;
+            for delay_ms in RETRY_DELAYS_MS {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                match fs::rename(src, dst) {
+                    Ok(()) => return Ok(()),
+                    Err(retry_err)
+                        if matches!(
+                            retry_err.kind(),
+                            io::ErrorKind::AlreadyExists | io::ErrorKind::PermissionDenied
+                        ) =>
+                    {
+                        last_err = retry_err;
+                    }
+                    Err(retry_err) => return Err(retry_err),
+                }
             }
-            fs::rename(src, dst)
+            let Some(parent) = dst.parent() else {
+                return Err(last_err);
+            };
+            let file_name = dst
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("goodfetch");
+            let pid = std::process::id();
+            let seq = ATOMIC_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let backup = parent.join(format!(".{file_name}.bak.{pid}.{seq}"));
+            swap_with_backup(src, dst, &backup)
         }
         Err(err) => Err(err),
     }
+}
+
+#[cfg(any(windows, test))]
+fn swap_with_backup(src: &Path, dst: &Path, backup: &Path) -> io::Result<()> {
+    let _ = fs::remove_file(backup);
+    match fs::rename(dst, backup) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return fs::rename(src, dst),
+        Err(err) => return Err(err),
+    }
+    if let Err(swap_err) = fs::rename(src, dst) {
+        let _ = fs::rename(backup, dst);
+        return Err(swap_err);
+    }
+    let _ = fs::remove_file(backup);
+    Ok(())
 }
 
 /// Structured refusal for a non-portable, traversing, reserved, or colliding Recipe path.
@@ -369,11 +409,13 @@ pub fn validate_portable_path(raw: &str) -> Result<String, PathRefusal> {
 /// Validates that a set of NFC-normalized paths has zero exact duplicates, zero NFC collisions,
 /// zero case-insensitive collisions, and zero file-vs-folder collisions across every OS filesystem.
 /// When a collision exists, names the later colliding path or folder in raw UTF-8 byte order.
-pub fn check_distinct_portable_paths(nfc_paths: &[String]) -> Result<(), PathRefusal> {
-    let mut sorted: Vec<&str> = nfc_paths.iter().map(String::as_str).collect();
+pub fn check_distinct_portable_paths<'a>(
+    nfc_paths: impl IntoIterator<Item = &'a str>,
+) -> Result<(), PathRefusal> {
+    let mut sorted: Vec<&'a str> = nfc_paths.into_iter().collect();
     sorted.sort_unstable();
 
-    let mut seen: HashMap<String, (&str, bool)> = HashMap::with_capacity(sorted.len() * 2);
+    let mut seen: HashMap<String, (&'a str, bool)> = HashMap::with_capacity(sorted.len() * 2);
     for path in sorted {
         for (idx, _) in path.match_indices('/') {
             let folder = &path[..idx];
@@ -397,4 +439,34 @@ pub fn check_distinct_portable_paths(nfc_paths: &[String]) -> Result<(), PathRef
         seen.insert(folded, (path, false));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn swap_with_backup_replaces_atomically_and_rolls_back_on_error() {
+        let tmp = TempDir::new().expect("tempdir");
+        let dst = tmp.path().join("vault.enc");
+        let src = tmp.path().join(".vault.enc.tmp");
+        let backup = tmp.path().join(".vault.enc.bak");
+
+        fs::write(&dst, b"original-vault").expect("write dst");
+        fs::write(&src, b"updated-vault").expect("write src");
+        swap_with_backup(&src, &dst, &backup).expect("swap succeeds");
+        assert_eq!(fs::read(&dst).expect("read dst"), b"updated-vault");
+        assert!(!backup.exists(), "backup cleaned up after success");
+
+        // When src is missing, dst must be restored intact from backup
+        let missing_src = tmp.path().join(".missing.tmp");
+        let err = swap_with_backup(&missing_src, &dst, &backup).expect_err("missing src fails");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert_eq!(
+            fs::read(&dst).expect("dst preserved after rollback"),
+            b"updated-vault"
+        );
+        assert!(!backup.exists(), "backup moved back to dst");
+    }
 }

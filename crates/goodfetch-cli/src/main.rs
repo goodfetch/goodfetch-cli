@@ -4,7 +4,6 @@ mod upgrade;
 
 use std::env;
 use std::ffi::OsString;
-use std::io;
 use std::path::PathBuf;
 use std::process;
 use std::time::Instant;
@@ -16,12 +15,14 @@ use goodfetch_core::{
     CliContext, CommandOutcome, ConfigPaths, CredentialStoreMode, ExitCode, OutputMode,
 };
 use goodfetch_telemetry::{
-    CommandMetrics, EffectivePolicy, TelemetryAction, TelemetryArgs, TelemetryEnv, TelemetryEvent,
-    dispatch_telemetry, emit_event, prepare_stdio_session,
+    CommandMetrics, EffectivePolicy, TelemetryArgs, TelemetryEnv, TelemetryEvent,
+    dispatch_event_nonblocking, dispatch_telemetry, prepare_stdio_session,
+    run_detached_sender_from_stdin,
 };
 use secrecy::SecretString;
 
 const CLI_VERSION: &str = env!("CARGO_PKG_VERSION");
+const INTERNAL_TELEMETRY_SEND_SUBCOMMAND: &str = "__telemetry-send";
 
 /// Top-level Goodfetch CLI arguments.
 #[derive(Debug, Parser)]
@@ -85,6 +86,9 @@ enum TopCommand {
     Telemetry(TelemetryArgs),
     /// Upgrade the standalone `goodfetch` binary with SHA-256 verification.
     Upgrade(upgrade::UpgradeArgs),
+    /// Internal detached telemetry event sender invoked by the parent CLI process.
+    #[command(name = INTERNAL_TELEMETRY_SEND_SUBCOMMAND, hide = true)]
+    TelemetrySend,
 }
 
 impl TopCommand {
@@ -94,16 +98,12 @@ impl TopCommand {
             Self::Local(cmd) => cmd.command_label(),
             Self::Telemetry(args) => args.action.command_label(),
             Self::Upgrade(_) => "upgrade",
+            Self::TelemetrySend => INTERNAL_TELEMETRY_SEND_SUBCOMMAND,
         }
     }
 
-    fn skips_post_telemetry(&self) -> bool {
-        matches!(
-            self,
-            Self::Telemetry(TelemetryArgs {
-                action: TelemetryAction::Disable | TelemetryAction::Log,
-            })
-        )
+    fn skips_telemetry(&self) -> bool {
+        matches!(self, Self::Telemetry(_) | Self::TelemetrySend)
     }
 }
 
@@ -117,14 +117,21 @@ fn main() -> process::ExitCode {
     }
 
     let started = Instant::now();
-    let flag_names = extract_flag_names(&raw_args);
-    let json_requested = flag_names.iter().any(|f| f == "--json");
+    let json_requested = has_json_flag(&raw_args);
 
     let cli = match Cli::try_parse_from(&raw_args) {
         Ok(parsed) => parsed,
         Err(err) => {
             return match err.kind() {
-                ErrorKind::DisplayHelp | ErrorKind::DisplayVersion => {
+                ErrorKind::DisplayVersion => {
+                    if json_requested {
+                        println!("{{\"version\":\"{CLI_VERSION}\"}}");
+                    } else {
+                        let _ = err.print();
+                    }
+                    ExitCode::Success.into()
+                }
+                ErrorKind::DisplayHelp => {
                     let _ = err.print();
                     ExitCode::Success.into()
                 }
@@ -144,6 +151,16 @@ fn main() -> process::ExitCode {
             };
         }
     };
+
+    if matches!(cli.command, TopCommand::TelemetrySend) {
+        if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            rt.block_on(run_detached_sender_from_stdin());
+        }
+        return ExitCode::Success.into();
+    }
 
     let output = if cli.json {
         OutputMode::Json
@@ -181,16 +198,7 @@ fn main() -> process::ExitCode {
     );
 
     let command_label = cli.command.command_label();
-    let skips_post_telemetry = cli.command.skips_post_telemetry();
-    let telemetry_env = TelemetryEnv::from_process();
-
-    // Never prompt or send telemetry when running `telemetry disable|log|enable|status`;
-    // only prepare interactive prompt / first-run notice for normal commands.
-    let session_decision = if matches!(cli.command, TopCommand::Telemetry(_)) {
-        prepare_stdio_session(&ctx.paths, &telemetry_env, OutputMode::Json).ok()
-    } else {
-        prepare_stdio_session(&ctx.paths, &telemetry_env, ctx.output).ok()
-    };
+    let skips_telemetry = cli.command.skips_telemetry();
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -209,18 +217,27 @@ fn main() -> process::ExitCode {
     };
 
     let outcome: CommandOutcome = runtime.block_on(async {
-        let outcome = match cli.command {
+        match cli.command {
             TopCommand::Cloud(cmd) => goodfetch_cloud_client::dispatch(cmd, &ctx).await,
             TopCommand::Local(cmd) => goodfetch_local::dispatch(cmd, &ctx).await,
             TopCommand::Telemetry(args) => dispatch_telemetry(args, &ctx),
             TopCommand::Upgrade(args) => upgrade::dispatch_upgrade(args, &ctx).await,
-        };
+            TopCommand::TelemetrySend => CommandOutcome::ok(),
+        }
+    });
 
-        if !skips_post_telemetry
-            && let Some(decision) = session_decision
+    // Resolve telemetry consent AFTER subcommand dispatch so user-initiated HTTP calls
+    // (such as login or upgrade) can organically record `X-Goodfetch-Telemetry-Mode` first
+    // and subcommands never contend with telemetry for stdin. Never prompt or emit on `telemetry *`.
+    if !skips_telemetry {
+        let telemetry_env = TelemetryEnv::from_process();
+        if let Ok(decision) = prepare_stdio_session(&ctx.paths, &telemetry_env, ctx.output)
             && decision.policy != EffectivePolicy::Disabled
         {
-            let mut flags = flag_names;
+            let mut flags = Vec::new();
+            if cli.json {
+                flags.push("--json".to_owned());
+            }
             flags.extend(outcome.flags.iter().cloned());
             let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             let event = TelemetryEvent::from_metrics(
@@ -235,19 +252,14 @@ fn main() -> process::ExitCode {
                 &telemetry_env,
                 decision.install_id,
             );
-            let stderr = io::stderr();
-            let mut err_lock = stderr.lock();
-            emit_event(
+            dispatch_event_nonblocking(
                 decision.policy,
                 &event,
                 telemetry_env.collector_endpoint(),
-                &mut err_lock,
-            )
-            .await;
+                INTERNAL_TELEMETRY_SEND_SUBCOMMAND,
+            );
         }
-
-        outcome
-    });
+    }
 
     outcome.exit_code.into()
 }
@@ -276,9 +288,8 @@ fn try_fast_version(args: &[OsString]) -> Option<ExitCode> {
     Some(ExitCode::Success)
 }
 
-/// Extracts strictly flag names (`--json`, `-V`, etc.) without flag values or positional args.
-fn extract_flag_names(args: &[OsString]) -> Vec<String> {
-    let mut flags = Vec::new();
+/// Checks whether `--json` appears before `--` for formatting pre-clap parse/version output.
+fn has_json_flag(args: &[OsString]) -> bool {
     for arg in args.iter().skip(1) {
         let Some(text) = arg.to_str() else {
             continue;
@@ -286,14 +297,9 @@ fn extract_flag_names(args: &[OsString]) -> Vec<String> {
         if text == "--" {
             break;
         }
-        if text.starts_with("--") && text.len() > 2 {
-            let name = text.split_once('=').map_or(text, |(k, _)| k);
-            flags.push(name.to_owned());
-        } else if text.starts_with('-') && text.len() == 2 {
-            flags.push(text.to_owned());
+        if text == "--json" {
+            return true;
         }
     }
-    flags.sort();
-    flags.dedup();
-    flags
+    false
 }
