@@ -252,15 +252,16 @@ fn main() -> process::ExitCode {
                 &telemetry_env,
                 decision.install_id,
             );
-            dispatch_event_nonblocking(
+            runtime.block_on(dispatch_event_nonblocking(
                 decision.policy,
                 &event,
                 telemetry_env.collector_endpoint(),
                 INTERNAL_TELEMETRY_SEND_SUBCOMMAND,
-            );
+            ));
         }
     }
 
+    runtime.shutdown_background();
     outcome.exit_code.into()
 }
 

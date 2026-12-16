@@ -5,6 +5,7 @@ pub mod regions;
 use std::env;
 use std::fs;
 use std::io::{self, BufRead, IsTerminal, Read, Write};
+#[cfg(unix)]
 use std::process;
 use std::time::Duration;
 
@@ -39,6 +40,8 @@ pub const TELEMETRY_MODE_ENV: &str = "GOODFETCH_TELEMETRY_MODE";
 
 const INSTALL_ID_ROTATION_DAYS: i64 = 30;
 const COLLECTOR_TIMEOUT: Duration = Duration::from_millis(750);
+#[cfg(not(unix))]
+const WINDOWS_COLLECTOR_TIMEOUT: Duration = Duration::from_millis(120);
 const PLACEHOLDER_INSTALL_ID: &str = "00000000-0000-4000-8000-000000000000";
 
 /// Strict list of event field names allowed to leave the machine.
@@ -552,24 +555,63 @@ pub fn write_log_event<W: Write>(event: &TelemetryEvent, stderr_sink: &mut W) {
     }
 }
 
-/// Sends a single telemetry event to `endpoint` with a bounded timeout, silently dropping errors.
-pub async fn send_event_http(event: &TelemetryEvent, endpoint: &str) {
+async fn send_event_http_with_timeout(event: &TelemetryEvent, endpoint: &str, timeout: Duration) {
     let Ok(client) = reqwest::Client::builder()
-        .timeout(COLLECTOR_TIMEOUT)
+        .connect_timeout(timeout)
+        .timeout(timeout)
         .user_agent(format!("goodfetch-cli/{}", event.cli_version))
         .build()
     else {
         return;
     };
-    let _ = client.post(endpoint).json(event).send().await;
+    let _ = tokio::time::timeout(timeout, client.post(endpoint).json(event).send()).await;
+}
+
+/// Sends a single telemetry event to `endpoint` with a bounded timeout, silently dropping errors.
+pub async fn send_event_http(event: &TelemetryEvent, endpoint: &str) {
+    send_event_http_with_timeout(event, endpoint, COLLECTOR_TIMEOUT).await;
+}
+
+#[cfg(unix)]
+async fn dispatch_enabled_event(event: &TelemetryEvent, endpoint: &str, sender_subcommand: &str) {
+    let Ok(exe) = env::current_exe() else {
+        return;
+    };
+    let Ok(payload) = serde_json::to_vec(&DetachedTelemetryPayload {
+        endpoint: endpoint.to_owned(),
+        event: event.clone(),
+    }) else {
+        return;
+    };
+    let Ok(mut child) = process::Command::new(exe)
+        .arg(sender_subcommand)
+        .stdin(process::Stdio::piped())
+        .stdout(process::Stdio::null())
+        .stderr(process::Stdio::null())
+        .spawn()
+    else {
+        return;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(&payload);
+    }
+    // Drop `child` intentionally without waiting so CLI exit never stalls on network I/O.
+}
+
+#[cfg(not(unix))]
+async fn dispatch_enabled_event(event: &TelemetryEvent, endpoint: &str, _sender_subcommand: &str) {
+    send_event_http_with_timeout(event, endpoint, WINDOWS_COLLECTOR_TIMEOUT).await;
 }
 
 /// Dispatches a telemetry event without blocking CLI exit or holding stderr locks across `.await`.
 /// - `Disabled`: no-op.
 /// - `LogOnly`: writes the exact allow-listed JSON payload to `stderr` synchronously.
-/// - `Enabled`: spawns a detached `current_exe() <sender_subcommand>` process with `stdin` pipe
-///   and null `stdout`/`stderr`, writing the payload and returning immediately.
-pub fn dispatch_event_nonblocking(
+/// - `Enabled`:
+///   - On Unix, spawns a detached `current_exe() <sender_subcommand>` process with a `stdin` pipe
+///     and null `stdout`/`stderr`, writing the payload and returning immediately.
+///   - On Windows and other non-Unix platforms, sends in-process with a short bounded timeout
+///     (`WINDOWS_COLLECTOR_TIMEOUT`) so no grandchild inherits caller `stdout`/`stderr` pipes.
+pub async fn dispatch_event_nonblocking(
     policy: EffectivePolicy,
     event: &TelemetryEvent,
     endpoint: &str,
@@ -583,28 +625,7 @@ pub fn dispatch_event_nonblocking(
             write_log_event(event, &mut err_lock);
         }
         EffectivePolicy::Enabled => {
-            let Ok(exe) = env::current_exe() else {
-                return;
-            };
-            let Ok(payload) = serde_json::to_vec(&DetachedTelemetryPayload {
-                endpoint: endpoint.to_owned(),
-                event: event.clone(),
-            }) else {
-                return;
-            };
-            let Ok(mut child) = process::Command::new(exe)
-                .arg(sender_subcommand)
-                .stdin(process::Stdio::piped())
-                .stdout(process::Stdio::null())
-                .stderr(process::Stdio::null())
-                .spawn()
-            else {
-                return;
-            };
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(&payload);
-            }
-            // Drop `child` intentionally without waiting so CLI exit never stalls on network I/O.
+            dispatch_enabled_event(event, endpoint, sender_subcommand).await;
         }
     }
 }

@@ -546,13 +546,18 @@ async fn enabled_telemetry_does_not_block_cli_exit_against_stalled_collector() {
 
     let _parsed: serde_json::Value =
         serde_json::from_slice(&out.stdout).expect("stdout remains valid json");
+    let max_elapsed = if cfg!(windows) {
+        std::time::Duration::from_millis(400)
+    } else {
+        std::time::Duration::from_millis(250)
+    };
     assert!(
-        elapsed < std::time::Duration::from_millis(250),
-        "CLI exit was stalled by telemetry collector: took {elapsed:?}"
+        elapsed < max_elapsed,
+        "CLI exit was stalled by telemetry collector: took {elapsed:?} (limit {max_elapsed:?})"
     );
     stalled_server.abort();
 
-    // 2. Responsive collector: detached background sender delivers the allow-listed POST
+    // 2. Responsive collector: telemetry sender delivers the allow-listed POST
     let live_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind live");
     let live_addr = live_listener.local_addr().expect("live addr");
     let live_server = tokio::spawn(async move {

@@ -246,7 +246,8 @@ pub fn os_keyring_store() -> Result<Arc<CredentialStore>, VaultError> {
 #[cfg(target_os = "linux")]
 pub fn os_keyring_store() -> Result<Arc<CredentialStore>, VaultError> {
     run_keyring_op(|| {
-        let store = zbus_secret_service_keyring_store::Store::new().map_err(map_keyring_error)?;
+        let store: Arc<CredentialStore> =
+            zbus_secret_service_keyring_store::Store::new().map_err(map_keyring_error)?;
         Ok(store)
     })
 }
