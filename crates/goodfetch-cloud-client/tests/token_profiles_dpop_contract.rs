@@ -2,16 +2,23 @@ use std::collections::HashSet;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use clap::Parser;
+use goodfetch_cloud_client::CloudCommand;
+use goodfetch_cloud_client::auth::{
+    CiOidcProviderEnv, DeviceAuthorizationResponse, is_safe_browser_url,
+};
 use goodfetch_cloud_client::dpop::{DPOP_MAX_PROOF_BYTES, DpopSigner, normalize_htu};
 use goodfetch_cloud_client::profiles::{
     DEFAULT_DASHBOARD_URL, DEFAULT_GATEWAY_URL, ProfileRecord, ProfilesFile, vault_token_key,
 };
 use goodfetch_cloud_client::token::{
-    CredentialKind, CredentialSource, TokenError, is_placeholder_token, is_valid_named_token,
-    is_valid_pipeline_pass, redact_secrets, resolve_direct_credential, validate_direct_credential,
+    CLOUD_TOKEN_ENV, CredentialKind, CredentialSource, TokenError, is_placeholder_token,
+    is_valid_named_token, is_valid_pipeline_pass, read_cloud_token_with, redact_secrets,
+    resolve_direct_credential, validate_direct_credential,
 };
 use goodfetch_core::ConfigPaths;
 use p256::ecdsa::{Signature, VerifyingKey, signature::Verifier};
+use secrecy::ExposeSecret;
 use secrecy::SecretString;
 use tempfile::TempDir;
 
@@ -138,6 +145,139 @@ fn redact_secrets_scrubs_explicit_values_and_gft_and_bearer_patterns() {
     assert!(!scrubbed.contains(VALID_TOKEN_B));
     assert!(!scrubbed.contains(secret));
     assert!(scrubbed.contains("[REDACTED]"));
+
+    // Multi-space and tab OWS after Bearer must also be redacted.
+    for variant in [
+        "Authorization: Bearer  multi-space-secret",
+        "Authorization: Bearer\ttab-secret",
+        "Authorization: bearer \t  mixed-ows-secret, ok",
+    ] {
+        let out = redact_secrets(variant, &[]);
+        assert!(
+            !out.contains("secret"),
+            "failed to redact `{variant}` -> `{out}`"
+        );
+        assert!(
+            out.contains("[REDACTED]"),
+            "missing marker for `{variant}` -> `{out}`"
+        );
+    }
+
+    // Word ending in `bearer` is not treated as an HTTP Bearer scheme prefix.
+    assert_eq!(
+        redact_secrets("swordbearer retains value", &[]),
+        "swordbearer retains value"
+    );
+}
+
+#[test]
+fn default_gateway_url_uses_eu_region_and_browser_url_guard_blocks_unsafe_inputs() {
+    assert_eq!(DEFAULT_GATEWAY_URL, "https://eu.api.goodfetch.dev");
+
+    assert!(is_safe_browser_url(
+        "https://app.goodfetch.dev/cli/authorize?client_id=goodfetch-cli&response_type=code&state=abc"
+    ));
+    assert!(is_safe_browser_url(
+        "http://127.0.0.1:3200/cli/authorize?a=1&b=2"
+    ));
+
+    for bad in [
+        "",
+        "javascript:alert(1)",
+        "file:///etc/passwd",
+        "https://app.goodfetch.dev/cli\"&calc",
+        "https://app.goodfetch.dev/cli with spaces",
+        "https://app.goodfetch.dev/cli\r\nHeader: x",
+        "https://user:pass@app.goodfetch.dev/cli",
+        "not-a-url",
+    ] {
+        assert!(
+            !is_safe_browser_url(bad),
+            "expected browser URL guard to reject `{bad}`"
+        );
+    }
+}
+
+#[test]
+fn secret_bearing_structs_redact_debug_and_isolate_cloud_token_env_from_local_token_env() {
+    let device = DeviceAuthorizationResponse {
+        device_code: "secret-device-code-999".to_owned(),
+        user_code: "BCDF-GHJK".to_owned(),
+        verification_uri: "https://app.goodfetch.dev/cli".to_owned(),
+        verification_uri_complete: "https://app.goodfetch.dev/cli?code=BCDF-GHJK".to_owned(),
+        expires_in: 900,
+        interval: 5,
+    };
+    let dbg = format!("{device:?}");
+    assert!(
+        !dbg.contains("secret-device-code-999"),
+        "Debug leaked device_code: {dbg}"
+    );
+    assert!(dbg.contains("[REDACTED]"));
+    let serialized = serde_json::to_string(&device).expect("serialize device");
+    assert!(
+        !serialized.contains("secret-device-code-999"),
+        "Serialize must omit device_code: {serialized}"
+    );
+
+    let direct = validate_direct_credential(VALID_TOKEN_A, CredentialSource::Flag).expect("valid");
+    let direct_dbg = format!("{direct:?}");
+    assert!(!direct_dbg.contains(VALID_TOKEN_A));
+    assert!(direct_dbg.contains("[REDACTED]"));
+
+    let gh = CiOidcProviderEnv::GitHubActions {
+        request_url: "https://oidc.example/token".to_owned(),
+        request_token: SecretString::from("gh-secret-req-token"),
+    };
+    assert!(!format!("{gh:?}").contains("gh-secret-req-token"));
+
+    // Strictly reads GOODFETCH_CLOUD_TOKEN, never GOODFETCH_TOKEN.
+    assert_eq!(CLOUD_TOKEN_ENV, "GOODFETCH_CLOUD_TOKEN");
+    let only_local_env = read_cloud_token_with(|name| {
+        if name == "GOODFETCH_TOKEN" {
+            Some(VALID_TOKEN_A.to_owned())
+        } else {
+            None
+        }
+    });
+    assert!(only_local_env.is_none());
+
+    let cloud_env = read_cloud_token_with(|name| {
+        if name == "GOODFETCH_CLOUD_TOKEN" {
+            Some(VALID_TOKEN_B.to_owned())
+        } else {
+            None
+        }
+    })
+    .expect("reads GOODFETCH_CLOUD_TOKEN");
+    assert_eq!(cloud_env.expose_secret(), VALID_TOKEN_B);
+}
+
+#[derive(Debug, Parser)]
+struct TestCli {
+    #[command(subcommand)]
+    cmd: CloudCommand,
+}
+
+#[test]
+fn cli_surface_supports_pull_version_flag_and_omits_login_print_token() {
+    let digest = format!("sha256:{}", "a".repeat(64));
+    let parsed = TestCli::try_parse_from(["goodfetch", "pull", "demo", "--version", &digest])
+        .expect("pull --version parses cleanly");
+    match parsed.cmd {
+        CloudCommand::Pull(args) => {
+            assert_eq!(args.recipe, "demo");
+            assert_eq!(args.version.as_deref(), Some(digest.as_str()));
+            assert!(args.version_ref.is_none());
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    let rejected = TestCli::try_parse_from(["goodfetch", "login", "--oidc", "--print-token"]);
+    assert!(
+        rejected.is_err(),
+        "unrequested `login --print-token` must not exist on CLI surface"
+    );
 }
 
 #[test]

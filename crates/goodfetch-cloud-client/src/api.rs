@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
@@ -7,12 +8,14 @@ use goodfetch_core::output::{write_error, write_json};
 use goodfetch_core::{CliContext, CommandOutcome, OutputMode};
 use reqwest::Method;
 use reqwest::header::{HeaderName, HeaderValue};
+use secrecy::{ExposeSecret, SecretString};
+use serde::de::IgnoredAny;
 
 use crate::http::{
-    CloudClientError, DEFAULT_HTTP_TIMEOUT, build_http_client, generate_traceparent,
-    map_transport_error, resolve_auth,
+    CloudClientError, DEFAULT_HTTP_TIMEOUT, MAX_API_JSON_RESPONSE_BYTES, MAX_API_RESPONSE_BYTES,
+    build_http_client, generate_traceparent, map_transport_error, parse_gateway_http_error,
+    read_bounded_bytes, resolve_auth,
 };
-use crate::registry::parse_gateway_http_error;
 use crate::token::redact_secrets;
 
 const MAX_API_INPUT_BYTES: u64 = 50_000_000;
@@ -51,22 +54,9 @@ pub struct ApiArgs {
 
 /// Executes `goodfetch api [METHOD] <path>`.
 pub async fn dispatch_api(args: ApiArgs, ctx: &CliContext) -> CommandOutcome {
-    let mut out = Vec::new();
-    let mut err = Vec::new();
-    let outcome = dispatch_api_with_io(args, ctx, &mut out, &mut err).await;
-    if !out.is_empty() {
-        let stdout = io::stdout();
-        let mut handle = stdout.lock();
-        let _ = handle.write_all(&out);
-        let _ = handle.flush();
-    }
-    if !err.is_empty() {
-        let stderr = io::stderr();
-        let mut handle = stderr.lock();
-        let _ = handle.write_all(&err);
-        let _ = handle.flush();
-    }
-    outcome
+    let mut stdout = io::stdout();
+    let mut stderr = io::stderr();
+    dispatch_api_with_io(args, ctx, &mut stdout, &mut stderr).await
 }
 
 /// Executes `goodfetch api [METHOD] <path>`, writing output into caller-provided `stdout`/`stderr`.
@@ -134,43 +124,30 @@ async fn run_api<WOut: Write>(
         Some(raw_data.as_bytes().to_vec())
     } else if let Some(ref input_path) = args.input {
         if input_path.as_os_str() == "-" {
-            let mut buf = Vec::new();
-            io::stdin()
-                .take(MAX_API_INPUT_BYTES + 1)
-                .read_to_end(&mut buf)
-                .map_err(|err| {
+            Some(read_bounded_input(
+                io::stdin(),
+                MAX_API_INPUT_BYTES,
+                "stdin",
+            )?)
+        } else {
+            let file = fs::File::open(input_path).map_err(|err| {
+                if err.kind() == io::ErrorKind::NotFound {
+                    CloudClientError::not_found(
+                        "input_not_found",
+                        format!("input file `{}` was not found: {err}", input_path.display()),
+                    )
+                } else {
                     CloudClientError::general(
                         "input_read_error",
-                        format!("failed to read request body from stdin: {err}"),
+                        format!("failed to open `{}`: {err}", input_path.display()),
                     )
-                })?;
-            if u64::try_from(buf.len()).unwrap_or(u64::MAX) > MAX_API_INPUT_BYTES {
-                return Err(CloudClientError::invalid_input(
-                    "body_too_large",
-                    format!("request body exceeds {MAX_API_INPUT_BYTES} bytes"),
-                ));
-            }
-            Some(buf)
-        } else {
-            let meta = fs::metadata(input_path).map_err(|err| {
-                CloudClientError::not_found(
-                    "input_not_found",
-                    format!("failed to read `{}`: {err}", input_path.display()),
-                )
+                }
             })?;
-            if meta.len() > MAX_API_INPUT_BYTES {
-                return Err(CloudClientError::invalid_input(
-                    "body_too_large",
-                    format!("request body exceeds {MAX_API_INPUT_BYTES} bytes"),
-                ));
-            }
-            let bytes = fs::read(input_path).map_err(|err| {
-                CloudClientError::general(
-                    "input_read_error",
-                    format!("failed to read `{}`: {err}", input_path.display()),
-                )
-            })?;
-            Some(bytes)
+            Some(read_bounded_input(
+                file,
+                MAX_API_INPUT_BYTES,
+                &input_path.display().to_string(),
+            )?)
         }
     } else {
         None
@@ -188,7 +165,7 @@ async fn run_api<WOut: Write>(
         })?;
 
     let mut parsed_headers: Vec<(HeaderName, HeaderValue)> = Vec::with_capacity(args.headers.len());
-    let mut sensitive_values: Vec<String> = Vec::new();
+    let mut sensitive_values: Vec<SecretString> = Vec::new();
     let mut has_content_type = false;
 
     for raw_header in &args.headers {
@@ -200,21 +177,27 @@ async fn run_api<WOut: Write>(
         };
         let name_trimmed = name_raw.trim();
         let value_trimmed = value_raw.trim();
-        if name_trimmed.eq_ignore_ascii_case("authorization") {
+        if name_trimmed.eq_ignore_ascii_case("authorization")
+            || name_trimmed.eq_ignore_ascii_case("proxy-authorization")
+        {
             return Err(CloudClientError::invalid_input(
                 "authorization_header_refused",
-                "custom `Authorization` headers are refused; `goodfetch api` authenticates automatically with your active profile or `--token`",
+                "custom `Authorization` and `Proxy-Authorization` headers are refused; `goodfetch api` authenticates automatically with your active profile or `--token`",
             ));
         }
         if name_trimmed.eq_ignore_ascii_case("content-type") {
             has_content_type = true;
         }
-        if name_trimmed.to_ascii_lowercase().contains("token")
-            || name_trimmed.to_ascii_lowercase().contains("secret")
-            || name_trimmed.to_ascii_lowercase().contains("cookie")
-            || name_trimmed.to_ascii_lowercase().contains("key")
+        let lower_name = name_trimmed.to_ascii_lowercase();
+        if (lower_name.contains("token")
+            || lower_name.contains("secret")
+            || lower_name.contains("cookie")
+            || lower_name.contains("key")
+            || lower_name.contains("auth")
+            || lower_name.contains("pass"))
+            && !value_trimmed.is_empty()
         {
-            sensitive_values.push(value_trimmed.to_owned());
+            sensitive_values.push(SecretString::from(value_trimmed));
         }
         let name = HeaderName::from_bytes(name_trimmed.as_bytes()).map_err(|_| {
             CloudClientError::invalid_input(
@@ -238,7 +221,7 @@ async fn run_api<WOut: Write>(
     let mut secret_refs: Vec<&str> = Vec::with_capacity(sensitive_values.len() + 1);
     secret_refs.push(bearer_token);
     for val in &sensitive_values {
-        secret_refs.push(val.as_str());
+        secret_refs.push(val.expose_secret());
     }
 
     let url = format!("{}{normalized_path}", auth.gateway_url);
@@ -252,7 +235,7 @@ async fn run_api<WOut: Write>(
     }
 
     if let Some(body) = body_bytes {
-        if !has_content_type && serde_json::from_slice::<serde_json::Value>(&body).is_ok() {
+        if !has_content_type && serde_json::from_slice::<IgnoredAny>(&body).is_ok() {
             req = req.header("Content-Type", "application/json");
         }
         req = req.body(body);
@@ -264,10 +247,13 @@ async fn run_api<WOut: Write>(
         .map_err(|err| map_transport_error(&err, &secret_refs))?;
 
     let status = resp.status();
-    let resp_bytes = resp
-        .bytes()
-        .await
-        .map_err(|err| map_transport_error(&err, &secret_refs))?;
+    let max_response_bytes = if status.is_success() {
+        MAX_API_RESPONSE_BYTES
+    } else {
+        MAX_API_JSON_RESPONSE_BYTES
+    };
+    let resp_bytes =
+        read_bounded_bytes(resp, max_response_bytes, "response_too_large", &secret_refs).await?;
 
     if !status.is_success() {
         let body_text = String::from_utf8_lossy(&resp_bytes);
@@ -282,7 +268,10 @@ async fn run_api<WOut: Write>(
         OutputMode::Json => {
             if resp_bytes.is_empty() {
                 let _ = write_json(stdout, &serde_json::json!({ "status": status.as_u16() }));
-            } else if let Ok(json_val) = serde_json::from_slice::<serde_json::Value>(&resp_bytes) {
+            } else if let Ok(mut json_val) =
+                serde_json::from_slice::<serde_json::Value>(&resp_bytes)
+            {
+                redact_json_value(&mut json_val, &secret_refs);
                 let _ = write_json(stdout, &json_val);
             } else {
                 let text = redact_secrets(&String::from_utf8_lossy(&resp_bytes), &secret_refs);
@@ -297,9 +286,15 @@ async fn run_api<WOut: Write>(
         }
         OutputMode::Human => {
             if !resp_bytes.is_empty() {
-                let _ = stdout.write_all(&resp_bytes);
-                if !resp_bytes.ends_with(b"\n") {
-                    let _ = stdout.write_all(b"\n");
+                if let Ok(text) = std::str::from_utf8(&resp_bytes) {
+                    let scrubbed = redact_secrets(text, &secret_refs);
+                    let _ = stdout.write_all(scrubbed.as_bytes());
+                    if !scrubbed.ends_with('\n') {
+                        let _ = stdout.write_all(b"\n");
+                    }
+                } else {
+                    let output = redact_binary_bytes(&resp_bytes, &secret_refs);
+                    let _ = stdout.write_all(&output);
                 }
                 let _ = stdout.flush();
             }
@@ -307,6 +302,91 @@ async fn run_api<WOut: Write>(
     }
 
     Ok(CommandOutcome::ok())
+}
+
+fn read_bounded_input<R: Read>(
+    reader: R,
+    max_bytes: u64,
+    label: &str,
+) -> Result<Vec<u8>, CloudClientError> {
+    let mut buf = Vec::new();
+    reader
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|err| {
+            CloudClientError::general(
+                "input_read_error",
+                format!("failed to read request body from `{label}`: {err}"),
+            )
+        })?;
+    if u64::try_from(buf.len()).unwrap_or(u64::MAX) > max_bytes {
+        return Err(CloudClientError::invalid_input(
+            "body_too_large",
+            format!("request body exceeds {max_bytes} bytes"),
+        ));
+    }
+    Ok(buf)
+}
+
+fn redact_json_value(value: &mut serde_json::Value, secrets: &[&str]) {
+    match value {
+        serde_json::Value::String(s) => {
+            *s = redact_secrets(s, secrets);
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                redact_json_value(item, secrets);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            let needs_key_redaction = map.keys().any(|k| redact_secrets(k, secrets) != *k);
+            if needs_key_redaction {
+                let old = std::mem::take(map);
+                for (k, mut v) in old {
+                    redact_json_value(&mut v, secrets);
+                    map.insert(redact_secrets(&k, secrets), v);
+                }
+            } else {
+                for val in map.values_mut() {
+                    redact_json_value(val, secrets);
+                }
+            }
+        }
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
+    }
+}
+
+fn redact_binary_bytes<'a>(bytes: &'a [u8], secrets: &[&str]) -> Cow<'a, [u8]> {
+    let active_needles: Vec<&[u8]> = secrets
+        .iter()
+        .filter(|s| !s.is_empty())
+        .map(|s| s.as_bytes())
+        .collect();
+    if active_needles.is_empty() {
+        return Cow::Borrowed(bytes);
+    }
+    let has_any = active_needles
+        .iter()
+        .any(|needle| bytes.windows(needle.len()).any(|w| w == *needle));
+    if !has_any {
+        return Cow::Borrowed(bytes);
+    }
+    let mut current = bytes.to_vec();
+    for needle in active_needles {
+        let mut next = Vec::with_capacity(current.len());
+        let mut i = 0;
+        while i < current.len() {
+            if current[i..].starts_with(needle) {
+                next.extend_from_slice(b"[REDACTED]");
+                i += needle.len();
+            } else {
+                next.push(current[i]);
+                i += 1;
+            }
+        }
+        current = next;
+    }
+    Cow::Owned(current)
 }
 
 fn normalize_api_path(raw: &str) -> Result<String, CloudClientError> {
@@ -332,5 +412,26 @@ fn normalize_api_path(raw: &str) -> Result<String, CloudClientError> {
         Ok(trimmed.to_owned())
     } else {
         Ok(format!("/{trimmed}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use goodfetch_core::ExitCode;
+
+    use super::read_bounded_input;
+
+    #[test]
+    fn read_bounded_input_enforces_byte_cap_without_reading_unbounded_streams() {
+        let exact = read_bounded_input(Cursor::new(vec![b'a'; 16]), 16, "test")
+            .expect("exact limit accepted");
+        assert_eq!(exact.len(), 16);
+
+        let err = read_bounded_input(Cursor::new(vec![b'b'; 17]), 16, "test")
+            .expect_err("over limit rejected");
+        assert_eq!(err.exit_code(), ExitCode::InvalidInput);
+        assert_eq!(err.error_code(), "body_too_large");
     }
 }

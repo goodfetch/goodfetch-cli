@@ -1,11 +1,14 @@
-use std::collections::HashMap;
+mod common;
+
 use std::fs;
 use std::io::Cursor;
-use std::process::Command;
+use std::path::PathBuf;
 
-use goodfetch_cloud_client::api::{ApiArgs, dispatch_api};
+use common::{VALID_TOKEN_A, make_ctx, read_http_request, write_http_response};
+use goodfetch_cloud_client::api::{ApiArgs, dispatch_api_with_io};
 use goodfetch_cloud_client::registry::{
-    PullArgs, PushArgs, VersionsArgs, dispatch_pull, dispatch_push, dispatch_versions,
+    PullArgs, PushArgs, VersionsArgs, dispatch_pull, dispatch_pull_with_io, dispatch_push,
+    dispatch_versions,
 };
 use goodfetch_cloud_client::secret::{
     SecretAction, SecretArgs, SecretRmArgs, SecretSetArgs, dispatch_secret, set_secret_from_reader,
@@ -14,99 +17,18 @@ use goodfetch_core::archive::{
     MAX_COMPRESSED_ARCHIVE_BYTES, read_version_archive, write_version_archive,
 };
 use goodfetch_core::digest::{DigestInputFile, recipe_tree_digest};
-use goodfetch_core::{CliContext, ConfigPaths, CredentialStoreMode, ExitCode, OutputMode};
+use goodfetch_core::{CliContext, CredentialStoreMode, ExitCode, OutputMode};
 use goodfetch_vault::{MAX_SECRET_BYTES, Namespace, Vault, VaultOpenOptions};
-use secrecy::SecretString;
 use tempfile::TempDir;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-const VALID_TOKEN_A: &str = "gft_0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcd0omAup";
-
-struct RawHttpRequest {
-    method: String,
-    target: String,
-    headers: HashMap<String, String>,
-    body: Vec<u8>,
-}
-
-async fn read_raw_http_request(stream: &mut tokio::net::TcpStream) -> Option<RawHttpRequest> {
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 8192];
-    let header_end = loop {
-        let n = stream.read(&mut chunk).await.ok()?;
-        if n == 0 {
-            return None;
-        }
-        buf.extend_from_slice(&chunk[..n]);
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos;
-        }
-    };
-    let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
-    let mut lines = head.lines();
-    let req_line = lines.next()?;
-    let mut req_parts = req_line.split_whitespace();
-    let method = req_parts.next()?.to_owned();
-    let target = req_parts.next()?.to_owned();
-
-    let mut headers = HashMap::new();
-    let mut content_len = 0usize;
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            let key = k.trim().to_ascii_lowercase();
-            let val = v.trim().to_owned();
-            if key == "content-length" {
-                content_len = val.parse::<usize>().unwrap_or(0);
-            }
-            headers.insert(key, val);
-        }
-    }
-
-    let body_start = header_end + 4;
-    while buf.len() < body_start + content_len {
-        let n = stream.read(&mut chunk).await.ok()?;
-        if n == 0 {
-            break;
-        }
-        buf.extend_from_slice(&chunk[..n]);
-    }
-    let body = buf[body_start..body_start + content_len].to_vec();
-    Some(RawHttpRequest {
-        method,
-        target,
-        headers,
-        body,
-    })
-}
-
-async fn write_raw_http_response(
-    stream: &mut tokio::net::TcpStream,
-    status: &str,
-    extra_headers: &[(&str, &str)],
-    body: &[u8],
-) {
-    let mut resp = format!(
-        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n",
-        body.len()
-    );
-    for (k, v) in extra_headers {
-        resp.push_str(&format!("{k}: {v}\r\n"));
-    }
-    resp.push_str("\r\n");
-    let _ = stream.write_all(resp.as_bytes()).await;
-    let _ = stream.write_all(body).await;
-}
-
 fn test_ctx(dir: &TempDir, token: Option<&str>) -> CliContext {
-    CliContext::new(
-        ConfigPaths::from_dir(dir.path()),
+    make_ctx(
+        dir,
         OutputMode::Json,
         CredentialStoreMode::File,
         None,
-        None,
-        token.map(|t| SecretString::from(t.to_owned())),
-        "0.1.0-test",
+        token,
     )
 }
 
@@ -299,7 +221,7 @@ async fn push_excludes_goodfetchignore_and_always_ignored_ignores_gitignore_pres
         // Push 1: with --parent (no --force)
         {
             let (mut stream, _) = listener.accept().await.expect("accept push 1");
-            let req = read_raw_http_request(&mut stream).await.expect("req 1");
+            let req = read_http_request(&mut stream).await.expect("req 1");
             assert_eq!(req.method, "POST");
             assert_eq!(req.target, "/v1/recipes/shop-prices/versions");
             assert_eq!(
@@ -386,7 +308,7 @@ async fn push_excludes_goodfetchignore_and_always_ignored_ignores_gitignore_pres
                 "again": false
             })
             .to_string();
-            write_raw_http_response(
+            write_http_response(
                 &mut stream,
                 "201 Created",
                 &[("Content-Type", "application/json")],
@@ -398,7 +320,7 @@ async fn push_excludes_goodfetchignore_and_always_ignored_ignores_gitignore_pres
         // Push 2: with --force + --parent -> MUST omit X-Goodfetch-Parent
         {
             let (mut stream, _) = listener.accept().await.expect("accept push 2");
-            let req = read_raw_http_request(&mut stream).await.expect("req 2");
+            let req = read_http_request(&mut stream).await.expect("req 2");
             assert!(
                 !req.headers.contains_key("x-goodfetch-parent"),
                 "--force must omit X-Goodfetch-Parent"
@@ -418,7 +340,7 @@ async fn push_excludes_goodfetchignore_and_always_ignored_ignores_gitignore_pres
                 "again": true
             })
             .to_string();
-            write_raw_http_response(
+            write_http_response(
                 &mut stream,
                 "200 OK",
                 &[("Content-Type", "application/json")],
@@ -501,12 +423,12 @@ async fn pull_blocks_traversal_symlink_git_and_digest_mismatch_before_writing_an
     let server = tokio::spawn(async move {
         for _ in 0..6 {
             let (mut stream, _) = listener.accept().await.expect("accept pull");
-            let req = read_raw_http_request(&mut stream).await.expect("req");
+            let req = read_http_request(&mut stream).await.expect("req");
             assert!(!req.headers.contains_key("dpop"));
             assert!(req.headers.contains_key("traceparent"));
 
             if req.target == "/v1/recipes/bad-traversal/versions/current" {
-                write_raw_http_response(
+                write_http_response(
                     &mut stream,
                     "200 OK",
                     &[
@@ -517,7 +439,7 @@ async fn pull_blocks_traversal_symlink_git_and_digest_mismatch_before_writing_an
                 )
                 .await;
             } else if req.target == "/v1/recipes/bad-symlink/versions/current" {
-                write_raw_http_response(
+                write_http_response(
                     &mut stream,
                     "200 OK",
                     &[
@@ -528,7 +450,7 @@ async fn pull_blocks_traversal_symlink_git_and_digest_mismatch_before_writing_an
                 )
                 .await;
             } else if req.target == "/v1/recipes/bad-git/versions/current" {
-                write_raw_http_response(
+                write_http_response(
                     &mut stream,
                     "200 OK",
                     &[
@@ -540,7 +462,7 @@ async fn pull_blocks_traversal_symlink_git_and_digest_mismatch_before_writing_an
                 .await;
             } else if req.target == "/v1/recipes/bad-digest/versions/current" {
                 let wrong_digest = format!("sha256:{}", "0".repeat(64));
-                write_raw_http_response(
+                write_http_response(
                     &mut stream,
                     "200 OK",
                     &[
@@ -551,7 +473,7 @@ async fn pull_blocks_traversal_symlink_git_and_digest_mismatch_before_writing_an
                 )
                 .await;
             } else if req.target == format!("/v1/recipes/demo/versions/{valid_digest_srv}") {
-                write_raw_http_response(
+                write_http_response(
                     &mut stream,
                     "200 OK",
                     &[
@@ -563,9 +485,9 @@ async fn pull_blocks_traversal_symlink_git_and_digest_mismatch_before_writing_an
                 )
                 .await;
             } else if req.target == "/v1/recipes/demo/versions?not_in_repository=true" {
-                write_raw_http_response(&mut stream, "204 No Content", &[], &[]).await;
+                write_http_response(&mut stream, "204 No Content", &[], &[]).await;
             } else {
-                write_raw_http_response(&mut stream, "404 Not Found", &[], b"{}").await;
+                write_http_response(&mut stream, "404 Not Found", &[], b"{}").await;
             }
         }
     });
@@ -581,6 +503,7 @@ async fn pull_blocks_traversal_symlink_git_and_digest_mismatch_before_writing_an
             PullArgs {
                 recipe: bad_recipe.to_owned(),
                 version_ref: None,
+                version: None,
                 not_in_repository: false,
                 into: Some(into.clone()),
                 force: false,
@@ -606,6 +529,7 @@ async fn pull_blocks_traversal_symlink_git_and_digest_mismatch_before_writing_an
         PullArgs {
             recipe: "demo".to_owned(),
             version_ref: Some(valid_digest.clone()),
+            version: None,
             not_in_repository: false,
             into: Some(trial_into.clone()),
             force: false,
@@ -625,6 +549,7 @@ async fn pull_blocks_traversal_symlink_git_and_digest_mismatch_before_writing_an
         PullArgs {
             recipe: "demo".to_owned(),
             version_ref: Some(valid_digest),
+            version: None,
             not_in_repository: false,
             into: Some(trial_into),
             force: false,
@@ -641,6 +566,7 @@ async fn pull_blocks_traversal_symlink_git_and_digest_mismatch_before_writing_an
         PullArgs {
             recipe: "demo".to_owned(),
             version_ref: None,
+            version: None,
             not_in_repository: true,
             into: Some(ci_into.clone()),
             force: false,
@@ -665,7 +591,7 @@ async fn versions_and_api_send_bearer_and_traceparent_and_redact_tokens_on_error
         // 1. versions
         {
             let (mut stream, _) = listener.accept().await.expect("accept versions");
-            let req = read_raw_http_request(&mut stream).await.expect("req");
+            let req = read_http_request(&mut stream).await.expect("req");
             assert_eq!(req.method, "GET");
             assert_eq!(req.target, "/v1/recipes/demo/versions");
             assert!(req.headers.contains_key("traceparent"));
@@ -683,7 +609,7 @@ async fn versions_and_api_send_bearer_and_traceparent_and_redact_tokens_on_error
                 }]
             })
             .to_string();
-            write_raw_http_response(
+            write_http_response(
                 &mut stream,
                 "200 OK",
                 &[("Content-Type", "application/json")],
@@ -694,7 +620,7 @@ async fn versions_and_api_send_bearer_and_traceparent_and_redact_tokens_on_error
         // 2. api POST /v1/custom with custom header + body
         {
             let (mut stream, _) = listener.accept().await.expect("accept api");
-            let req = read_raw_http_request(&mut stream).await.expect("req");
+            let req = read_http_request(&mut stream).await.expect("req");
             assert_eq!(req.method, "POST");
             assert_eq!(req.target, "/v1/custom");
             assert_eq!(
@@ -707,7 +633,7 @@ async fn versions_and_api_send_bearer_and_traceparent_and_redact_tokens_on_error
             );
             assert!(req.headers.contains_key("traceparent"));
             assert_eq!(req.body, br#"{"ok":true}"#);
-            write_raw_http_response(
+            write_http_response(
                 &mut stream,
                 "200 OK",
                 &[("Content-Type", "application/json")],
@@ -718,11 +644,11 @@ async fn versions_and_api_send_bearer_and_traceparent_and_redact_tokens_on_error
         // 3. api error echoing bearer token -> CLI must redact and return ExitCode::Auth
         {
             let (mut stream, _) = listener.accept().await.expect("accept api err");
-            let _ = read_raw_http_request(&mut stream).await.expect("req");
+            let _ = read_http_request(&mut stream).await.expect("req");
             let bad = format!(
                 r#"{{"error":"unauthorized","message":"rejected Bearer {VALID_TOKEN_A}"}}"#
             );
-            write_raw_http_response(
+            write_http_response(
                 &mut stream,
                 "401 Unauthorized",
                 &[("Content-Type", "application/json")],
@@ -746,7 +672,9 @@ async fn versions_and_api_send_bearer_and_traceparent_and_redact_tokens_on_error
     .await;
     assert_eq!(ver_out.exit_code, ExitCode::Success);
 
-    let api_ok = dispatch_api(
+    let mut ok_stdout = Vec::new();
+    let mut ok_stderr = Vec::new();
+    let api_ok = dispatch_api_with_io(
         ApiArgs {
             method: None,
             headers: vec!["X-Custom: hello".to_owned()],
@@ -757,11 +685,19 @@ async fn versions_and_api_send_bearer_and_traceparent_and_redact_tokens_on_error
             target: vec!["POST".to_owned(), "/v1/custom".to_owned()],
         },
         &ctx,
+        &mut ok_stdout,
+        &mut ok_stderr,
     )
     .await;
     assert_eq!(api_ok.exit_code, ExitCode::Success);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&ok_stdout).expect("json"),
+        serde_json::json!({ "echo": true })
+    );
 
-    let api_401 = dispatch_api(
+    let mut err_stdout = Vec::new();
+    let mut err_stderr = Vec::new();
+    let api_401 = dispatch_api_with_io(
         ApiArgs {
             method: None,
             headers: Vec::new(),
@@ -772,12 +708,29 @@ async fn versions_and_api_send_bearer_and_traceparent_and_redact_tokens_on_error
             target: vec!["/v1/secret".to_owned()],
         },
         &ctx,
+        &mut err_stdout,
+        &mut err_stderr,
     )
     .await;
     assert_eq!(api_401.exit_code, ExitCode::Auth);
+    let combined_401 = format!(
+        "{}{}",
+        String::from_utf8_lossy(&err_stdout),
+        String::from_utf8_lossy(&err_stderr)
+    );
+    assert!(
+        !combined_401.contains(VALID_TOKEN_A),
+        "401 output leaked token: {combined_401}"
+    );
+    assert!(
+        combined_401.contains("[REDACTED]"),
+        "401 output missing [REDACTED]: {combined_401}"
+    );
 
     // Refusing external URL in `goodfetch api` prevents bearer leakage
-    let api_ext = dispatch_api(
+    let mut ext_out = Vec::new();
+    let mut ext_err = Vec::new();
+    let api_ext = dispatch_api_with_io(
         ApiArgs {
             method: None,
             headers: Vec::new(),
@@ -788,10 +741,596 @@ async fn versions_and_api_send_bearer_and_traceparent_and_redact_tokens_on_error
             target: vec!["https://evil.example/steal".to_owned()],
         },
         &ctx,
+        &mut ext_out,
+        &mut ext_err,
     )
     .await;
     assert_eq!(api_ext.exit_code, ExitCode::InvalidInput);
 
     server.await.expect("server done");
-    let _ = Command::new("true");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pull_version_flag_force_swap_and_destination_guards() {
+    let files_new = [
+        DigestInputFile {
+            path: "goodfetch-recipe.toml",
+            bytes: b"version = \"0.1\"\nname = \"demo\"\n",
+        },
+        DigestInputFile {
+            path: "src/index.ts",
+            bytes: b"export const v = 2\n",
+        },
+    ];
+    let digest_new = recipe_tree_digest(&files_new, false)
+        .expect("digest")
+        .digest;
+    let zip_new = write_version_archive(&files_new, MAX_COMPRESSED_ARCHIVE_BYTES).expect("zip");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind gw");
+    let gw_origin = format!("http://{}", listener.local_addr().expect("addr"));
+    let digest_srv = digest_new.clone();
+    let zip_srv = zip_new.clone();
+
+    let server = tokio::spawn(async move {
+        // 1. `--version <sha256>` pull
+        // 2. `--force` non-empty destination replacement
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let req = read_http_request(&mut stream).await.expect("req");
+            assert_eq!(
+                req.target,
+                format!("/v1/recipes/demo/versions/{digest_srv}")
+            );
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                &[
+                    ("Content-Type", "application/zip"),
+                    ("X-Goodfetch-Digest", &digest_srv),
+                ],
+                &zip_srv,
+            )
+            .await;
+        }
+    });
+
+    let cfg = TempDir::new().expect("cfg");
+    let work = TempDir::new().expect("work");
+    let ctx = test_ctx(&cfg, Some(VALID_TOKEN_A));
+
+    // 1. Conflicting `--version` + positional `[version_ref]` -> InvalidInput
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let conflict_both = dispatch_pull_with_io(
+        PullArgs {
+            recipe: "demo".to_owned(),
+            version_ref: Some("current".to_owned()),
+            version: Some(digest_new.clone()),
+            not_in_repository: false,
+            into: Some(work.path().join("conflict-1")),
+            force: false,
+            gateway_url: Some(gw_origin.clone()),
+        },
+        &ctx,
+        &mut out,
+        &mut err,
+    )
+    .await;
+    assert_eq!(conflict_both.exit_code, ExitCode::InvalidInput);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&out).expect("json")["error"]["code"],
+        "conflicting_arguments"
+    );
+
+    // 2. Conflicting `--version` + `--not-in-repository` -> InvalidInput
+    out.clear();
+    let conflict_nir = dispatch_pull_with_io(
+        PullArgs {
+            recipe: "demo".to_owned(),
+            version_ref: None,
+            version: Some(digest_new.clone()),
+            not_in_repository: true,
+            into: Some(work.path().join("conflict-2")),
+            force: false,
+            gateway_url: Some(gw_origin.clone()),
+        },
+        &ctx,
+        &mut out,
+        &mut err,
+    )
+    .await;
+    assert_eq!(conflict_nir.exit_code, ExitCode::InvalidInput);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&out).expect("json")["error"]["code"],
+        "conflicting_arguments"
+    );
+
+    // 3. Empty `--into ""`, CWD `.`, and ancestor `..` refused (even with `--force`)
+    for bad_dest in [PathBuf::from(""), PathBuf::from("."), PathBuf::from("..")] {
+        out.clear();
+        let res = dispatch_pull_with_io(
+            PullArgs {
+                recipe: "demo".to_owned(),
+                version_ref: None,
+                version: None,
+                not_in_repository: false,
+                into: Some(bad_dest.clone()),
+                force: true,
+                gateway_url: Some(gw_origin.clone()),
+            },
+            &ctx,
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert_eq!(
+            res.exit_code,
+            ExitCode::InvalidInput,
+            "destination `{}` must be refused",
+            bad_dest.display()
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&out).expect("json")["error"]["code"],
+            "invalid_destination"
+        );
+    }
+
+    // 4. Existing regular file refused even with `--force`
+    let reg_file = work.path().join("not-a-dir");
+    fs::write(&reg_file, b"hello").expect("write file");
+    out.clear();
+    let res_file = dispatch_pull_with_io(
+        PullArgs {
+            recipe: "demo".to_owned(),
+            version_ref: None,
+            version: None,
+            not_in_repository: false,
+            into: Some(reg_file),
+            force: true,
+            gateway_url: Some(gw_origin.clone()),
+        },
+        &ctx,
+        &mut out,
+        &mut err,
+    )
+    .await;
+    assert_eq!(res_file.exit_code, ExitCode::InvalidInput);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&out).expect("json")["error"]["code"],
+        "destination_not_directory"
+    );
+
+    // 5. Existing symlink refused even with `--force` (Unix)
+    #[cfg(unix)]
+    {
+        let real_dir = work.path().join("real-target");
+        fs::create_dir_all(&real_dir).expect("mkdir");
+        let link_dest = work.path().join("link-dest");
+        std::os::unix::fs::symlink(&real_dir, &link_dest).expect("symlink");
+        out.clear();
+        let res_link = dispatch_pull_with_io(
+            PullArgs {
+                recipe: "demo".to_owned(),
+                version_ref: None,
+                version: None,
+                not_in_repository: false,
+                into: Some(link_dest),
+                force: true,
+                gateway_url: Some(gw_origin.clone()),
+            },
+            &ctx,
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert_eq!(res_link.exit_code, ExitCode::InvalidInput);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&out).expect("json")["error"]["code"],
+            "unsafe_destination"
+        );
+    }
+
+    // 6. `--version <sha256>` pull into fresh directory succeeds
+    let fresh_dest = work.path().join("by-version-flag");
+    out.clear();
+    let ok_ver = dispatch_pull_with_io(
+        PullArgs {
+            recipe: "demo".to_owned(),
+            version_ref: None,
+            version: Some(digest_new.clone()),
+            not_in_repository: false,
+            into: Some(fresh_dest.clone()),
+            force: false,
+            gateway_url: Some(gw_origin.clone()),
+        },
+        &ctx,
+        &mut out,
+        &mut err,
+    )
+    .await;
+    assert_eq!(ok_ver.exit_code, ExitCode::Success);
+    assert_eq!(
+        fs::read_to_string(fresh_dest.join("src/index.ts")).expect("read"),
+        "export const v = 2\n"
+    );
+
+    // 7. `--force` atomically replaces non-empty destination directory and cleans up temp/backup dirs
+    let existing = work.path().join("replace-me");
+    fs::create_dir_all(existing.join("stale")).expect("mkdir");
+    fs::write(existing.join("stale/old.txt"), b"old").expect("write old");
+    out.clear();
+    let ok_force = dispatch_pull_with_io(
+        PullArgs {
+            recipe: "demo".to_owned(),
+            version_ref: None,
+            version: Some(digest_new),
+            not_in_repository: false,
+            into: Some(existing.clone()),
+            force: true,
+            gateway_url: Some(gw_origin),
+        },
+        &ctx,
+        &mut out,
+        &mut err,
+    )
+    .await;
+    assert_eq!(ok_force.exit_code, ExitCode::Success);
+    assert!(
+        !existing.join("stale/old.txt").exists(),
+        "old files must be replaced"
+    );
+    assert_eq!(
+        fs::read_to_string(existing.join("src/index.ts")).expect("new file"),
+        "export const v = 2\n"
+    );
+    let siblings: Vec<String> = fs::read_dir(work.path())
+        .expect("read_dir")
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|name| name.contains("goodfetch-stage") || name.contains("goodfetch-bak"))
+        .collect();
+    assert!(
+        siblings.is_empty(),
+        "no staging or backup directories should remain: {siblings:?}"
+    );
+
+    server.await.expect("server done");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn api_supports_input_file_quiet_human_and_redacts_2xx_json_human_and_binary_while_refusing_auth_headers()
+ {
+    let work = TempDir::new().expect("work");
+    let cfg = TempDir::new().expect("cfg");
+    let ctx_json = make_ctx(
+        &cfg,
+        OutputMode::Json,
+        CredentialStoreMode::File,
+        None,
+        Some(VALID_TOKEN_A),
+    );
+    let ctx_human = make_ctx(
+        &cfg,
+        OutputMode::Human,
+        CredentialStoreMode::File,
+        None,
+        Some(VALID_TOKEN_A),
+    );
+
+    // 1. Refuse both `Authorization` and `Proxy-Authorization` headers up-front
+    for forbidden_hdr in [
+        "Authorization: Bearer custom",
+        "Proxy-Authorization: Basic dXNlcjpwYXNz",
+    ] {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let res = dispatch_api_with_io(
+            ApiArgs {
+                method: None,
+                headers: vec![forbidden_hdr.to_owned()],
+                data: None,
+                input: None,
+                quiet: false,
+                gateway_url: Some("http://127.0.0.1:1".to_owned()),
+                target: vec!["/v1/ping".to_owned()],
+            },
+            &ctx_json,
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert_eq!(res.exit_code, ExitCode::InvalidInput);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&out).expect("json")["error"]["code"],
+            "authorization_header_refused"
+        );
+    }
+
+    // 2. Missing `--input` returns ExitCode::NotFound; unreadable `--input` returns ExitCode::General
+    {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let res = dispatch_api_with_io(
+            ApiArgs {
+                method: None,
+                headers: Vec::new(),
+                data: None,
+                input: Some(work.path().join("does-not-exist.json")),
+                quiet: false,
+                gateway_url: Some("http://127.0.0.1:1".to_owned()),
+                target: vec!["/v1/ping".to_owned()],
+            },
+            &ctx_json,
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert_eq!(res.exit_code, ExitCode::NotFound);
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let locked = work.path().join("locked.json");
+        fs::write(&locked, b"{}").expect("write");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).expect("chmod 000");
+        // Verify we aren't running as root (which can still read mode 000 files).
+        if fs::File::open(&locked).is_err() {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let res = dispatch_api_with_io(
+                ApiArgs {
+                    method: None,
+                    headers: Vec::new(),
+                    data: None,
+                    input: Some(locked.clone()),
+                    quiet: false,
+                    gateway_url: Some("http://127.0.0.1:1".to_owned()),
+                    target: vec!["/v1/ping".to_owned()],
+                },
+                &ctx_json,
+                &mut out,
+                &mut err,
+            )
+            .await;
+            assert_eq!(
+                res.exit_code,
+                ExitCode::General,
+                "PermissionDenied on --input must map to General, not NotFound"
+            );
+        }
+        let _ = fs::set_permissions(&locked, fs::Permissions::from_mode(0o600));
+    }
+
+    let input_file = work.path().join("payload.json");
+    fs::write(&input_file, br#"{"hello":"world"}"#).expect("write payload");
+    let clean_png: Vec<u8> = vec![0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xff, 0xfe];
+    let mut dirty_bin: Vec<u8> = vec![0x89, 0x50, 0x4e, 0x47, 0xff, 0xfe];
+    dirty_bin.extend_from_slice(VALID_TOKEN_A.as_bytes());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind gw");
+    let gw_origin = format!("http://{}", listener.local_addr().expect("addr"));
+    let clean_png_srv = clean_png.clone();
+    let dirty_bin_srv = dirty_bin.clone();
+
+    let test_pass_hdr_val = "aaaaaaaa-pass-test";
+    let test_pass_hdr_val_srv = test_pass_hdr_val.to_owned();
+    let test_pass_hdr = format!("X-Password: {test_pass_hdr_val}");
+    let server = tokio::spawn(async move {
+        // Req 1: --input file POST + 2xx JSON echoing bearer & custom X-Auth-Custom & X-Password
+        {
+            let (mut s, _) = listener.accept().await.expect("a1");
+            let req = read_http_request(&mut s).await.expect("r1");
+            assert_eq!(req.method, "POST");
+            assert_eq!(
+                req.headers.get("content-type").map(String::as_str),
+                Some("application/json")
+            );
+            assert_eq!(req.body, br#"{"hello":"world"}"#);
+            let resp = serde_json::json!({
+                "nested": {
+                    "tok": format!("Bearer  {VALID_TOKEN_A}"),
+                    "auth": "my-custom-auth-val",
+                    "pass": test_pass_hdr_val_srv
+                }
+            })
+            .to_string();
+            write_http_response(
+                &mut s,
+                "200 OK",
+                &[("Content-Type", "application/json")],
+                resp.as_bytes(),
+            )
+            .await;
+        }
+        // Req 2: --quiet suppresses stdout
+        {
+            let (mut s, _) = listener.accept().await.expect("a2");
+            let _ = read_http_request(&mut s).await.expect("r2");
+            write_http_response(
+                &mut s,
+                "200 OK",
+                &[("Content-Type", "application/json")],
+                br#"{"should_not_print":true}"#,
+            )
+            .await;
+        }
+        // Req 3: 2xx Human UTF-8 echoing Bearer\t<tok> + X-Password -> redacted
+        {
+            let (mut s, _) = listener.accept().await.expect("a3");
+            let _ = read_http_request(&mut s).await.expect("r3");
+            let body = format!("ok Bearer\t{VALID_TOKEN_A} pass={test_pass_hdr_val_srv}");
+            write_http_response(
+                &mut s,
+                "200 OK",
+                &[("Content-Type", "text/plain")],
+                body.as_bytes(),
+            )
+            .await;
+        }
+        // Req 4: 2xx Human clean binary -> stays byte-exact (no extra trailing newline!)
+        {
+            let (mut s, _) = listener.accept().await.expect("a4");
+            let _ = read_http_request(&mut s).await.expect("r4");
+            write_http_response(
+                &mut s,
+                "200 OK",
+                &[("Content-Type", "application/octet-stream")],
+                &clean_png_srv,
+            )
+            .await;
+        }
+        // Req 5: 2xx Human binary containing bearer token bytes -> token bytes redacted
+        {
+            let (mut s, _) = listener.accept().await.expect("a5");
+            let _ = read_http_request(&mut s).await.expect("r5");
+            write_http_response(
+                &mut s,
+                "200 OK",
+                &[("Content-Type", "application/octet-stream")],
+                &dirty_bin_srv,
+            )
+            .await;
+        }
+    });
+
+    // Test Req 1: --input + 2xx JSON redaction
+    let mut out1 = Vec::new();
+    let mut err1 = Vec::new();
+    let res1 = dispatch_api_with_io(
+        ApiArgs {
+            method: None,
+            headers: vec![
+                "X-Auth-Custom: my-custom-auth-val".to_owned(),
+                test_pass_hdr.clone(),
+            ],
+            data: None,
+            input: Some(input_file),
+            quiet: false,
+            gateway_url: Some(gw_origin.clone()),
+            target: vec!["/v1/echo".to_owned()],
+        },
+        &ctx_json,
+        &mut out1,
+        &mut err1,
+    )
+    .await;
+    assert_eq!(res1.exit_code, ExitCode::Success);
+    let out1_text = String::from_utf8(out1).expect("utf8");
+    assert!(
+        !out1_text.contains(VALID_TOKEN_A),
+        "2xx JSON leaked token: {out1_text}"
+    );
+    assert!(
+        !out1_text.contains("my-custom-auth-val"),
+        "2xx JSON leaked auth hdr: {out1_text}"
+    );
+    assert!(
+        !out1_text.contains(test_pass_hdr_val),
+        "2xx JSON leaked pass hdr: {out1_text}"
+    );
+
+    // Test Req 2: --quiet
+    let mut out2 = Vec::new();
+    let mut err2 = Vec::new();
+    let res2 = dispatch_api_with_io(
+        ApiArgs {
+            method: None,
+            headers: Vec::new(),
+            data: None,
+            input: None,
+            quiet: true,
+            gateway_url: Some(gw_origin.clone()),
+            target: vec!["/v1/quiet".to_owned()],
+        },
+        &ctx_json,
+        &mut out2,
+        &mut err2,
+    )
+    .await;
+    assert_eq!(res2.exit_code, ExitCode::Success);
+    assert!(out2.is_empty(), "-q must suppress stdout");
+
+    // Test Req 3: 2xx Human UTF-8 redaction
+    let mut out3 = Vec::new();
+    let mut err3 = Vec::new();
+    let res3 = dispatch_api_with_io(
+        ApiArgs {
+            method: None,
+            headers: vec![test_pass_hdr],
+            data: None,
+            input: None,
+            quiet: false,
+            gateway_url: Some(gw_origin.clone()),
+            target: vec!["/v1/text".to_owned()],
+        },
+        &ctx_human,
+        &mut out3,
+        &mut err3,
+    )
+    .await;
+    assert_eq!(res3.exit_code, ExitCode::Success);
+    let out3_text = String::from_utf8(out3).expect("utf8");
+    assert!(
+        !out3_text.contains(VALID_TOKEN_A),
+        "2xx Human leaked token: {out3_text}"
+    );
+    assert!(
+        !out3_text.contains(test_pass_hdr_val),
+        "2xx Human leaked pass: {out3_text}"
+    );
+    assert!(out3_text.contains("[REDACTED]"));
+
+    // Test Req 4: 2xx Human clean binary stays byte-exact
+    let mut out4 = Vec::new();
+    let mut err4 = Vec::new();
+    let res4 = dispatch_api_with_io(
+        ApiArgs {
+            method: None,
+            headers: Vec::new(),
+            data: None,
+            input: None,
+            quiet: false,
+            gateway_url: Some(gw_origin.clone()),
+            target: vec!["/v1/bin-clean".to_owned()],
+        },
+        &ctx_human,
+        &mut out4,
+        &mut err4,
+    )
+    .await;
+    assert_eq!(res4.exit_code, ExitCode::Success);
+    assert_eq!(out4, clean_png, "clean binary output must stay byte-exact");
+
+    // Test Req 5: 2xx Human dirty binary redacts token bytes
+    let mut out5 = Vec::new();
+    let mut err5 = Vec::new();
+    let res5 = dispatch_api_with_io(
+        ApiArgs {
+            method: None,
+            headers: Vec::new(),
+            data: None,
+            input: None,
+            quiet: false,
+            gateway_url: Some(gw_origin),
+            target: vec!["/v1/bin-dirty".to_owned()],
+        },
+        &ctx_human,
+        &mut out5,
+        &mut err5,
+    )
+    .await;
+    assert_eq!(res5.exit_code, ExitCode::Success);
+    assert!(
+        !out5
+            .windows(VALID_TOKEN_A.len())
+            .any(|w| w == VALID_TOKEN_A.as_bytes()),
+        "binary response containing bearer bytes must be redacted"
+    );
+    assert!(
+        out5.windows(b"[REDACTED]".len())
+            .any(|w| w == b"[REDACTED]")
+    );
+
+    server.await.expect("server done");
 }

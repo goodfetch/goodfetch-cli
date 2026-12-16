@@ -18,7 +18,7 @@ pub const PROFILES_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_DASHBOARD_URL: &str = "https://app.goodfetch.dev";
 
 /// Default Goodfetch Cloud Gateway origin.
-pub const DEFAULT_GATEWAY_URL: &str = "https://api.goodfetch.dev";
+pub const DEFAULT_GATEWAY_URL: &str = "https://eu.api.goodfetch.dev";
 
 /// Environment variable overriding the Dashboard origin.
 pub const DASHBOARD_URL_ENV: &str = "GOODFETCH_DASHBOARD_URL";
@@ -177,23 +177,37 @@ pub fn normalize_origin_url(raw: &str) -> Result<String, ProfileError> {
     Ok(normalized)
 }
 
+fn resolve_service_url(
+    flag: Option<&str>,
+    env_name: &str,
+    profile_url: Option<&str>,
+    default_url: &str,
+) -> Result<String, ProfileError> {
+    if let Some(raw) = flag {
+        return normalize_origin_url(raw);
+    }
+    if let Ok(env_val) = env::var(env_name)
+        && !env_val.trim().is_empty()
+    {
+        return normalize_origin_url(&env_val);
+    }
+    if let Some(url) = profile_url {
+        return normalize_origin_url(url);
+    }
+    Ok(default_url.to_owned())
+}
+
 /// Resolves the Dashboard base URL: explicit flag -> `GOODFETCH_DASHBOARD_URL` -> profile -> default.
 pub fn resolve_dashboard_url(
     flag: Option<&str>,
     profile: Option<&ProfileRecord>,
 ) -> Result<String, ProfileError> {
-    if let Some(raw) = flag {
-        return normalize_origin_url(raw);
-    }
-    if let Ok(env_val) = env::var(DASHBOARD_URL_ENV)
-        && !env_val.trim().is_empty()
-    {
-        return normalize_origin_url(&env_val);
-    }
-    if let Some(rec) = profile {
-        return normalize_origin_url(&rec.dashboard_url);
-    }
-    Ok(DEFAULT_DASHBOARD_URL.to_owned())
+    resolve_service_url(
+        flag,
+        DASHBOARD_URL_ENV,
+        profile.map(|rec| rec.dashboard_url.as_str()),
+        DEFAULT_DASHBOARD_URL,
+    )
 }
 
 /// Resolves the Gateway base URL: explicit flag -> `GOODFETCH_URL` -> profile -> default.
@@ -201,18 +215,12 @@ pub fn resolve_gateway_url(
     flag: Option<&str>,
     profile: Option<&ProfileRecord>,
 ) -> Result<String, ProfileError> {
-    if let Some(raw) = flag {
-        return normalize_origin_url(raw);
-    }
-    if let Ok(env_val) = env::var(GATEWAY_URL_ENV)
-        && !env_val.trim().is_empty()
-    {
-        return normalize_origin_url(&env_val);
-    }
-    if let Some(rec) = profile {
-        return normalize_origin_url(&rec.gateway_url);
-    }
-    Ok(DEFAULT_GATEWAY_URL.to_owned())
+    resolve_service_url(
+        flag,
+        GATEWAY_URL_ENV,
+        profile.map(|rec| rec.gateway_url.as_str()),
+        DEFAULT_GATEWAY_URL,
+    )
 }
 
 impl ProfilesFile {

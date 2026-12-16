@@ -69,6 +69,10 @@ impl DirectCredential {
     pub fn expose(&self) -> &str {
         self.value.expose_secret()
     }
+
+    pub fn into_secret(self) -> SecretString {
+        self.value
+    }
 }
 
 impl fmt::Debug for DirectCredential {
@@ -198,14 +202,14 @@ pub fn validate_direct_credential(
     }
     if is_valid_named_token(raw) {
         return Ok(DirectCredential {
-            value: SecretString::from(raw.to_owned()),
+            value: SecretString::from(raw),
             kind: CredentialKind::NamedToken,
             source,
         });
     }
     if is_valid_pipeline_pass(raw) {
         return Ok(DirectCredential {
-            value: SecretString::from(raw.to_owned()),
+            value: SecretString::from(raw),
             kind: CredentialKind::PipelinePass,
             source,
         });
@@ -220,8 +224,16 @@ pub fn validate_direct_credential(
 
 /// Reads `GOODFETCH_CLOUD_TOKEN` from the current process environment (preserving empty values
 /// so accidental `GOODFETCH_CLOUD_TOKEN=""` is caught as a placeholder rather than silently skipped).
-pub fn read_cloud_token_env() -> Option<String> {
-    env::var(CLOUD_TOKEN_ENV).ok()
+pub fn read_cloud_token_env() -> Option<SecretString> {
+    read_cloud_token_with(|name| env::var(name).ok())
+}
+
+/// Reads `GOODFETCH_CLOUD_TOKEN` using a caller-supplied lookup (never `GOODFETCH_TOKEN`).
+pub fn read_cloud_token_with<F>(lookup: F) -> Option<SecretString>
+where
+    F: FnOnce(&str) -> Option<String>,
+{
+    lookup(CLOUD_TOKEN_ENV).map(SecretString::from)
 }
 
 /// Resolves direct token sources (`--token` over `GOODFETCH_CLOUD_TOKEN`), enforcing placeholder
@@ -297,15 +309,31 @@ fn redact_gft_tokens(input: &str) -> String {
 
 fn redact_bearer_values(input: &str) -> String {
     let lower = input.to_ascii_lowercase();
-    let needle = "bearer ";
+    let bytes = input.as_bytes();
+    let lower_bytes = lower.as_bytes();
+    let needle = "bearer";
     let mut out = String::with_capacity(input.len());
     let mut cursor = 0;
     while let Some(rel) = lower[cursor..].find(needle) {
         let match_start = cursor + rel;
-        let value_start = match_start + needle.len();
+        let after_word = match_start + needle.len();
+        let word_boundary_ok =
+            match_start == 0 || !lower_bytes[match_start - 1].is_ascii_alphanumeric();
+        let mut value_start = after_word;
+        if word_boundary_ok {
+            while value_start < lower_bytes.len()
+                && matches!(lower_bytes[value_start], b' ' | b'\t')
+            {
+                value_start += 1;
+            }
+        }
+        if !word_boundary_ok || value_start == after_word {
+            out.push_str(&input[cursor..after_word]);
+            cursor = after_word;
+            continue;
+        }
         out.push_str(&input[cursor..value_start]);
         let mut value_end = value_start;
-        let bytes = input.as_bytes();
         while value_end < bytes.len()
             && !bytes[value_end].is_ascii_whitespace()
             && !matches!(bytes[value_end], b'"' | b'\'' | b',' | b';')

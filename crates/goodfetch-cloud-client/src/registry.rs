@@ -1,8 +1,7 @@
 use std::env;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use clap::Args;
 use goodfetch_core::archive::{
@@ -10,19 +9,20 @@ use goodfetch_core::archive::{
     read_version_archive, write_version_archive,
 };
 use goodfetch_core::digest::{
-    DigestInputFile, prepare_recipe_package_files, recipe_tree_digest, recipe_tree_digest_prepared,
+    DigestInputFile, SelectedPackageFile, prepare_recipe_package_files, recipe_tree_digest_prepared,
 };
-use goodfetch_core::ignore::{collect_directory_files, has_unignored_storage};
+use goodfetch_core::ignore::{collect_directory_files, is_git_metadata_path};
 use goodfetch_core::output::{write_error, write_json};
 use goodfetch_core::{CliContext, CommandOutcome, OutputMode};
+use reqwest::header::HeaderValue;
 use serde::{Deserialize, Serialize};
 use toml_edit::Document;
 
 use crate::http::{
-    CloudClientError, DEFAULT_HTTP_TIMEOUT, build_http_client, exit_code_for_http_status,
-    generate_traceparent, map_transport_error, resolve_auth,
+    CloudClientError, DEFAULT_HTTP_TIMEOUT, MAX_API_JSON_RESPONSE_BYTES, ResolvedAuth,
+    build_http_client, generate_traceparent, map_transport_error, parse_gateway_http_error,
+    read_bounded_bytes, read_bounded_text, resolve_auth,
 };
-use crate::token::redact_secrets;
 
 pub const HEADER_DIGEST: &str = "X-Goodfetch-Digest";
 pub const HEADER_COMMIT: &str = "X-Goodfetch-Commit";
@@ -34,8 +34,8 @@ pub const HEADER_TRIAL: &str = "X-Goodfetch-Trial";
 
 const RECIPE_MANIFEST_FILE: &str = "goodfetch-recipe.toml";
 const CLOUD_MANIFEST_FILE: &str = "goodfetch-cloud.toml";
-
-static STAGE_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+const MAX_PUSH_LABELS: usize = 10;
+const MAX_PUSH_LABEL_LEN: usize = 100;
 
 /// Build state reported by the Goodfetch Cloud HTTP ZIP registry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,37 +119,6 @@ pub struct RegistryVersionListResponse {
     pub versions: Vec<RegistryVersionItem>,
 }
 
-#[derive(Debug, Deserialize)]
-struct GatewayArrivalIssue {
-    #[serde(default)]
-    file: Option<String>,
-    #[serde(default)]
-    path: Option<String>,
-    message: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct GatewayErrorEnvelope {
-    error: String,
-    message: String,
-    #[serde(default)]
-    reason: Option<String>,
-    #[serde(default)]
-    paths: Option<Vec<String>>,
-    #[serde(default)]
-    expected: Option<String>,
-    #[serde(default)]
-    computed: Option<String>,
-    #[serde(default)]
-    most: Option<u64>,
-    #[serde(default)]
-    size_bytes: Option<u64>,
-    #[serde(default)]
-    issues: Option<Vec<GatewayArrivalIssue>>,
-    #[serde(default)]
-    retry_after_ms: Option<u64>,
-}
-
 #[derive(Debug, Serialize)]
 struct PullNotInRepoNoChange {
     changed: bool,
@@ -213,6 +182,10 @@ pub struct PullArgs {
 
     /// Version reference (`current` or `sha256:<64 hex>`, including live Trial versions).
     pub version_ref: Option<String>,
+
+    /// Version reference (`current` or `sha256:<64 hex>`, including live Trial versions).
+    #[arg(long = "version", value_name = "REF")]
+    pub version: Option<String>,
 
     /// Pull the newest version not yet in the repository (`GET /v1/recipes/{recipe}/versions?not_in_repository=true`).
     #[arg(long)]
@@ -278,20 +251,90 @@ pub fn is_valid_digest(raw: &str) -> bool {
     hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Executes `goodfetch push`.
-pub async fn dispatch_push(args: PushArgs, ctx: &CliContext) -> CommandOutcome {
-    let mut out = Vec::new();
-    let mut err = Vec::new();
-    let outcome = dispatch_push_with_io(args, ctx, &mut out, &mut err).await;
-    flush_buffers(&out, &err);
-    outcome
+fn validate_recipe_name(name: &str) -> Result<(), CloudClientError> {
+    if is_valid_recipe_name(name) {
+        Ok(())
+    } else {
+        Err(CloudClientError::invalid_input(
+            "invalid_recipe_name",
+            format!(
+                "invalid recipe name `{name}`: use 1-100 lowercase letters, digits, `.`, `_`, or `-`"
+            ),
+        ))
+    }
 }
 
-/// Executes `goodfetch push`, capturing stdout/stderr into caller buffers (never holding stdio
-/// locks across `.await`).
+fn validate_and_join_labels(labels: &[String]) -> Result<Option<HeaderValue>, CloudClientError> {
+    if labels.is_empty() {
+        return Ok(None);
+    }
+    if labels.len() > MAX_PUSH_LABELS {
+        return Err(CloudClientError::invalid_input(
+            "invalid_label",
+            format!("at most {MAX_PUSH_LABELS} `--label` values may be provided"),
+        ));
+    }
+    let mut cleaned = Vec::with_capacity(labels.len());
+    for raw in labels {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.len() > MAX_PUSH_LABEL_LEN {
+            return Err(CloudClientError::invalid_input(
+                "invalid_label",
+                format!("each `--label` must be 1-{MAX_PUSH_LABEL_LEN} characters"),
+            ));
+        }
+        if trimmed.contains(',') {
+            return Err(CloudClientError::invalid_input(
+                "invalid_label",
+                format!(
+                    "label `{trimmed}` must not contain commas; pass `--label` multiple times instead"
+                ),
+            ));
+        }
+        if !trimmed.is_ascii() || HeaderValue::from_str(trimmed).is_err() {
+            return Err(CloudClientError::invalid_input(
+                "invalid_label",
+                format!("label `{trimmed}` must contain only valid ASCII header characters"),
+            ));
+        }
+        cleaned.push(trimmed);
+    }
+    let joined = cleaned.join(",");
+    let header_val = HeaderValue::from_str(&joined).map_err(|_| {
+        CloudClientError::invalid_input(
+            "invalid_label",
+            "labels could not be encoded as a valid HTTP header value",
+        )
+    })?;
+    Ok(Some(header_val))
+}
+
+/// Executes `goodfetch push`.
+pub async fn dispatch_push(args: PushArgs, ctx: &CliContext) -> CommandOutcome {
+    let is_tty = io::stdin().is_terminal() && io::stderr().is_terminal();
+    let stdin = io::BufReader::new(io::stdin());
+    let mut stdout = io::stdout();
+    let mut stderr = io::stderr();
+    dispatch_push_with_stdio(args, ctx, stdin, is_tty, &mut stdout, &mut stderr).await
+}
+
+/// Executes `goodfetch push`, capturing stdout/stderr into caller buffers (non-interactive stdin).
 pub async fn dispatch_push_with_io<WOut: Write, WErr: Write>(
     args: PushArgs,
     ctx: &CliContext,
+    stdout: &mut WOut,
+    stderr: &mut WErr,
+) -> CommandOutcome {
+    dispatch_push_with_stdio(args, ctx, io::empty(), false, stdout, stderr).await
+}
+
+/// Executes `goodfetch push` with explicit `stdin`/`is_tty`/`stdout`/`stderr` streams (used for
+/// both live terminal interactive monorepo selection and deterministic contract tests).
+pub async fn dispatch_push_with_stdio<RIn: BufRead, WOut: Write, WErr: Write>(
+    args: PushArgs,
+    ctx: &CliContext,
+    stdin: RIn,
+    is_tty: bool,
     stdout: &mut WOut,
     stderr: &mut WErr,
 ) -> CommandOutcome {
@@ -309,7 +352,7 @@ pub async fn dispatch_push_with_io<WOut: Write, WErr: Write>(
         flags.push("--no-wait".to_owned());
     }
 
-    match run_push(args, ctx, stdout, stderr).await {
+    match run_push(args, ctx, stdin, is_tty, stdout, stderr).await {
         Ok(outcome) => outcome.with_flags(flags),
         Err(err) => {
             let code = err.exit_code();
@@ -326,9 +369,11 @@ pub async fn dispatch_push_with_io<WOut: Write, WErr: Write>(
     }
 }
 
-async fn run_push<WOut: Write, WErr: Write>(
+async fn run_push<RIn: BufRead, WOut: Write, WErr: Write>(
     args: PushArgs,
     ctx: &CliContext,
+    stdin: RIn,
+    is_tty: bool,
     stdout: &mut WOut,
     stderr: &mut WErr,
 ) -> Result<CommandOutcome, CloudClientError> {
@@ -355,11 +400,11 @@ async fn run_push<WOut: Write, WErr: Write>(
             "`--parent` must be formatted as `sha256:<64 lowercase hex>`",
         ));
     }
+    let validated_labels = validate_and_join_labels(&args.labels)?;
 
-    let client = build_http_client(ctx.cli_version, DEFAULT_HTTP_TIMEOUT)?;
-    let auth = resolve_auth(ctx, None, args.gateway_url.as_deref(), true, &client).await?;
-
-    if args.all {
+    // Resolve target Recipe directories up-front (supporting `--all`, monorepo interactive
+    // multi-select, and non-TTY fail-fast when `--dir` is a monorepo root without a root manifest).
+    let multi_dirs: Option<Vec<PathBuf>> = if args.all {
         let dirs = discover_recipe_dirs(&args.dir)?;
         if dirs.is_empty() {
             return Err(CloudClientError::not_found(
@@ -370,21 +415,51 @@ async fn run_push<WOut: Write, WErr: Write>(
                 ),
             ));
         }
+        Some(dirs)
+    } else if args.recipe.is_none() && args.dir.is_dir() && !has_recipe_manifest(&args.dir) {
+        let discovered = discover_recipe_dirs(&args.dir)?;
+        if discovered.is_empty() {
+            None
+        } else if ctx.output.is_json() || !is_tty {
+            let listed = discovered
+                .iter()
+                .map(|dir| format_relative_recipe_path(&args.dir, dir))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(CloudClientError::invalid_input(
+                "monorepo_selection_required",
+                format!(
+                    "multiple Recipes found under `{}` ({listed}); pass `--all` to push every Recipe or `--dir <path>` to push one",
+                    args.dir.display()
+                ),
+            ));
+        } else {
+            let selected = prompt_monorepo_selection(&args.dir, &discovered, stdin, stderr)?;
+            Some(selected)
+        }
+    } else {
+        None
+    };
+
+    let client = build_http_client(ctx.cli_version, DEFAULT_HTTP_TIMEOUT)?;
+    let auth = resolve_auth(ctx, None, args.gateway_url.as_deref(), true, &client).await?;
+
+    if let Some(dirs) = multi_dirs {
         let mut results = Vec::with_capacity(dirs.len());
         for dir in dirs {
             let recipe_name = infer_recipe_name(&dir)?;
             let pushed = push_one_recipe(
                 &client,
-                &auth.gateway_url,
-                auth.expose_token(),
+                &auth,
                 &recipe_name,
                 &dir,
                 &args,
+                validated_labels.as_ref(),
                 stderr,
             )
             .await?;
             if !ctx.output.is_json() {
-                write_push_human(&pushed, stdout, stderr);
+                write_push_human(&pushed, args.hold_back, stdout, stderr);
             }
             results.push(pushed);
         }
@@ -396,14 +471,7 @@ async fn run_push<WOut: Write, WErr: Write>(
 
     let recipe_name = match &args.recipe {
         Some(explicit) => {
-            if !is_valid_recipe_name(explicit) {
-                return Err(CloudClientError::invalid_input(
-                    "invalid_recipe_name",
-                    format!(
-                        "invalid recipe name `{explicit}`: use 1-100 lowercase letters, digits, `.`, `_`, or `-`"
-                    ),
-                ));
-            }
+            validate_recipe_name(explicit)?;
             explicit.clone()
         }
         None => infer_recipe_name(&args.dir)?,
@@ -411,11 +479,11 @@ async fn run_push<WOut: Write, WErr: Write>(
 
     let pushed = push_one_recipe(
         &client,
-        &auth.gateway_url,
-        auth.expose_token(),
+        &auth,
         &recipe_name,
         &args.dir,
         &args,
+        validated_labels.as_ref(),
         stderr,
     )
     .await?;
@@ -425,7 +493,7 @@ async fn run_push<WOut: Write, WErr: Write>(
             let _ = write_json(stdout, &pushed);
         }
         OutputMode::Human => {
-            write_push_human(&pushed, stdout, stderr);
+            write_push_human(&pushed, args.hold_back, stdout, stderr);
         }
     }
     Ok(CommandOutcome::ok())
@@ -433,13 +501,15 @@ async fn run_push<WOut: Write, WErr: Write>(
 
 async fn push_one_recipe<WErr: Write>(
     client: &reqwest::Client,
-    gateway_url: &str,
-    bearer_token: &str,
+    auth: &ResolvedAuth,
     recipe: &str,
     recipe_dir: &Path,
     args: &PushArgs,
+    validated_labels: Option<&HeaderValue>,
     stderr: &mut WErr,
 ) -> Result<RegistryPushResponse, CloudClientError> {
+    let gateway_url = auth.gateway_url.as_str();
+    let bearer_token = auth.expose_token();
     if !recipe_dir.is_dir() {
         return Err(CloudClientError::not_found(
             "directory_not_found",
@@ -447,41 +517,50 @@ async fn push_one_recipe<WErr: Write>(
         ));
     }
 
-    let collected = collect_directory_files(recipe_dir)
-        .map_err(|err| CloudClientError::invalid_input("recipe_walk_error", err.to_string()))?;
-    if collected.is_empty() {
-        return Err(CloudClientError::invalid_input(
-            "empty_recipe",
-            format!(
-                "recipe directory `{}` contains no packable files after applying ignore rules",
+    // Scope unpacked file buffers (up to 250 MiB) so they are released before the async HTTP upload.
+    let (tree_digest, zip_bytes) = {
+        let collected = collect_directory_files(recipe_dir)
+            .map_err(|err| CloudClientError::invalid_input("recipe_walk_error", err.to_string()))?;
+        if collected.is_empty() {
+            return Err(CloudClientError::invalid_input(
+                "empty_recipe",
+                format!(
+                    "recipe directory `{}` contains no packable files after applying ignore rules",
+                    recipe_dir.display()
+                ),
+            ));
+        }
+
+        if collected
+            .iter()
+            .any(|file| file.path == "storage" || file.path.starts_with("storage/"))
+        {
+            let _ = writeln!(
+                stderr,
+                "warning: `storage/` is present in `{}` and not ignored by `.goodfetchignore`; add `storage/` to `.goodfetchignore` to exclude local run data",
                 recipe_dir.display()
-            ),
-        ));
-    }
+            );
+            let _ = stderr.flush();
+        }
 
-    let inputs: Vec<DigestInputFile<'_>> = collected
-        .iter()
-        .map(|entry| DigestInputFile {
-            path: entry.path.as_str(),
-            bytes: entry.bytes.as_slice(),
-        })
-        .collect();
+        let inputs: Vec<DigestInputFile<'_>> = collected
+            .iter()
+            .map(|entry| DigestInputFile {
+                path: entry.path.as_str(),
+                bytes: entry.bytes.as_slice(),
+            })
+            .collect();
 
-    if has_unignored_storage(&inputs) {
-        let _ = writeln!(
-            stderr,
-            "warning: `storage/` is present in `{}` and not ignored by `.goodfetchignore`; add `storage/` to `.goodfetchignore` to exclude local run data",
-            recipe_dir.display()
-        );
-        let _ = stderr.flush();
-    }
+        let prepared = prepare_recipe_package_files(&inputs, false)
+            .map_err(|err| CloudClientError::invalid_input("recipe_invalid", err.to_string()))?;
+        let tree_digest = recipe_tree_digest_prepared(&prepared);
 
-    let prepared = prepare_recipe_package_files(&inputs, false)
-        .map_err(|err| CloudClientError::invalid_input("recipe_invalid", err.to_string()))?;
-    let tree_digest = recipe_tree_digest_prepared(&prepared);
-
-    let zip_bytes = write_version_archive(&inputs, MAX_COMPRESSED_ARCHIVE_BYTES)
-        .map_err(|err| CloudClientError::invalid_input("archive_pack_error", err.to_string()))?;
+        let zip_bytes =
+            write_version_archive(&inputs, MAX_COMPRESSED_ARCHIVE_BYTES).map_err(|err| {
+                CloudClientError::invalid_input("archive_pack_error", err.to_string())
+            })?;
+        (tree_digest, zip_bytes)
+    };
 
     let url = format!("{gateway_url}/v1/recipes/{recipe}/versions");
     let mut req = client
@@ -502,17 +581,8 @@ async fn push_one_recipe<WErr: Write>(
     if args.hold_back {
         req = req.header(HEADER_HOLD_BACK, "true");
     }
-    if !args.labels.is_empty() {
-        let joined = args
-            .labels
-            .iter()
-            .map(|l| l.trim())
-            .filter(|l| !l.is_empty())
-            .collect::<Vec<_>>()
-            .join(",");
-        if !joined.is_empty() {
-            req = req.header(HEADER_LABELS, joined);
-        }
+    if let Some(labels_header) = validated_labels {
+        req = req.header(HEADER_LABELS, labels_header.clone());
     }
 
     let resp = req
@@ -522,10 +592,13 @@ async fn push_one_recipe<WErr: Write>(
         .map_err(|err| map_transport_error(&err, &[bearer_token]))?;
 
     let status = resp.status();
-    let text = resp
-        .text()
-        .await
-        .map_err(|err| map_transport_error(&err, &[bearer_token]))?;
+    let text = read_bounded_text(
+        resp,
+        MAX_API_JSON_RESPONSE_BYTES,
+        "response_too_large",
+        &[bearer_token],
+    )
+    .await?;
 
     if !status.is_success() {
         return Err(parse_gateway_http_error(status, &text, &[bearer_token]));
@@ -542,6 +615,7 @@ async fn push_one_recipe<WErr: Write>(
 
 fn write_push_human<WOut: Write, WErr: Write>(
     pushed: &RegistryPushResponse,
+    held_back: bool,
     stdout: &mut WOut,
     stderr: &mut WErr,
 ) {
@@ -555,8 +629,16 @@ fn write_push_human<WOut: Write, WErr: Write>(
             RegistryWaitReason::Diverged => "waiting (diverged parent)",
             RegistryWaitReason::Approval => "waiting (access approval)",
         }
-    } else {
+    } else if held_back {
         "stored (held back)"
+    } else {
+        match pushed.build.state {
+            RegistryBuildState::NotBuilt
+            | RegistryBuildState::Queued
+            | RegistryBuildState::Building => "stored (awaiting build)",
+            RegistryBuildState::Failed => "stored (build failed)",
+            RegistryBuildState::NotRequired | RegistryBuildState::Built => "stored",
+        }
     };
     let _ = writeln!(
         stdout,
@@ -576,11 +658,9 @@ fn write_push_human<WOut: Write, WErr: Write>(
 
 /// Executes `goodfetch pull`.
 pub async fn dispatch_pull(args: PullArgs, ctx: &CliContext) -> CommandOutcome {
-    let mut out = Vec::new();
-    let mut err = Vec::new();
-    let outcome = dispatch_pull_with_io(args, ctx, &mut out, &mut err).await;
-    flush_buffers(&out, &err);
-    outcome
+    let mut stdout = io::stdout();
+    let mut stderr = io::stderr();
+    dispatch_pull_with_io(args, ctx, &mut stdout, &mut stderr).await
 }
 
 /// Executes `goodfetch pull`, writing output into caller-provided `stdout`/`stderr` writers.
@@ -591,6 +671,9 @@ pub async fn dispatch_pull_with_io<WOut: Write, WErr: Write>(
     stderr: &mut WErr,
 ) -> CommandOutcome {
     let mut flags = Vec::new();
+    if args.version.is_some() {
+        flags.push("--version".to_owned());
+    }
     if args.not_in_repository {
         flags.push("--not-in-repository".to_owned());
     }
@@ -620,26 +703,28 @@ async fn run_pull<WOut: Write>(
     ctx: &CliContext,
     stdout: &mut WOut,
 ) -> Result<CommandOutcome, CloudClientError> {
-    if !is_valid_recipe_name(&args.recipe) {
-        return Err(CloudClientError::invalid_input(
-            "invalid_recipe_name",
-            format!(
-                "invalid recipe name `{}`: use 1-100 lowercase letters, digits, `.`, `_`, or `-`",
-                args.recipe
-            ),
-        ));
-    }
-    if args.not_in_repository && args.version_ref.is_some() {
+    validate_recipe_name(&args.recipe)?;
+    if args.version.is_some() && args.version_ref.is_some() {
         return Err(CloudClientError::invalid_input(
             "conflicting_arguments",
-            "cannot pass a version `[ref]` together with `--not-in-repository`",
+            "specify the version reference either positionally or with `--version`, not both",
+        ));
+    }
+    if args.not_in_repository && (args.version.is_some() || args.version_ref.is_some()) {
+        return Err(CloudClientError::invalid_input(
+            "conflicting_arguments",
+            "cannot pass a version reference together with `--not-in-repository`",
         ));
     }
 
     let requested_ref = if args.not_in_repository {
         None
     } else {
-        let r = args.version_ref.as_deref().unwrap_or("current");
+        let r = args
+            .version
+            .as_deref()
+            .or(args.version_ref.as_deref())
+            .unwrap_or("current");
         if r != "current" && !is_valid_digest(r) {
             return Err(CloudClientError::invalid_input(
                 "invalid_version_ref",
@@ -672,7 +757,7 @@ async fn run_pull<WOut: Write>(
         )
     };
 
-    let mut resp = client
+    let resp = client
         .get(&url)
         .header("Authorization", format!("Bearer {bearer_token}"))
         .header("traceparent", generate_traceparent())
@@ -699,10 +784,13 @@ async fn run_pull<WOut: Write>(
     }
 
     if !status.is_success() {
-        let text = resp
-            .text()
-            .await
-            .map_err(|err| map_transport_error(&err, &[bearer_token]))?;
+        let text = read_bounded_text(
+            resp,
+            MAX_API_JSON_RESPONSE_BYTES,
+            "response_too_large",
+            &[bearer_token],
+        )
+        .await?;
         return Err(parse_gateway_http_error(status, &text, &[bearer_token]));
     }
 
@@ -756,23 +844,13 @@ async fn run_pull<WOut: Write>(
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
 
     // Read response body with strict compressed size limit before decoding.
-    let mut zip_bytes = Vec::new();
-    let max_bytes = usize::try_from(MAX_COMPRESSED_ARCHIVE_BYTES).unwrap_or(usize::MAX);
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|err| map_transport_error(&err, &[bearer_token]))?
-    {
-        if zip_bytes.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(CloudClientError::general(
-                "archive_too_large",
-                format!(
-                    "downloaded archive exceeds maximum compressed size of {MAX_COMPRESSED_ARCHIVE_BYTES} bytes"
-                ),
-            ));
-        }
-        zip_bytes.extend_from_slice(&chunk);
-    }
+    let zip_bytes = read_bounded_bytes(
+        resp,
+        MAX_COMPRESSED_ARCHIVE_BYTES,
+        "archive_too_large",
+        &[bearer_token],
+    )
+    .await?;
 
     // Pre-validate every ZIP entry in memory BEFORE creating any staging directory or writing bytes.
     // Blocks traversal (`..`), absolute paths, backslashes, colons, symlinks, `.git/`, collisions, and bad CRCs.
@@ -782,17 +860,18 @@ async fn run_pull<WOut: Write>(
         MAX_UNPACKED_ARCHIVE_BYTES,
     )
     .map_err(|err| CloudClientError::general("unsafe_archive", err.to_string()))?;
+    drop(zip_bytes);
 
-    // Compute and verify `#1664` tree digest before touching the filesystem.
-    let digest_inputs: Vec<DigestInputFile<'_>> = extracted
+    // Compute and verify `#1664` tree digest directly over the validated, NFC-normalized,
+    // UTF-8 byte-ordered entries returned by `read_version_archive` before touching the filesystem.
+    let prepared: Vec<SelectedPackageFile<'_>> = extracted
         .iter()
-        .map(|entry| DigestInputFile {
-            path: entry.path.as_str(),
+        .map(|entry| SelectedPackageFile {
+            path: entry.path.clone(),
             bytes: entry.bytes.as_slice(),
         })
         .collect();
-    let computed = recipe_tree_digest(&digest_inputs, false)
-        .map_err(|err| CloudClientError::general("recipe_invalid", err.to_string()))?;
+    let computed = recipe_tree_digest_prepared(&prepared);
     if computed.digest != header_digest {
         return Err(CloudClientError::general(
             "digest_mismatch",
@@ -873,11 +952,9 @@ async fn run_pull<WOut: Write>(
 
 /// Executes `goodfetch versions`.
 pub async fn dispatch_versions(args: VersionsArgs, ctx: &CliContext) -> CommandOutcome {
-    let mut out = Vec::new();
-    let mut err = Vec::new();
-    let outcome = dispatch_versions_with_io(args, ctx, &mut out, &mut err).await;
-    flush_buffers(&out, &err);
-    outcome
+    let mut stdout = io::stdout();
+    let mut stderr = io::stderr();
+    dispatch_versions_with_io(args, ctx, &mut stdout, &mut stderr).await
 }
 
 /// Executes `goodfetch versions`, writing output into caller-provided `stdout`/`stderr` writers.
@@ -911,14 +988,7 @@ async fn run_versions<WOut: Write>(
 ) -> Result<CommandOutcome, CloudClientError> {
     let recipe = match args.recipe {
         Some(explicit) => {
-            if !is_valid_recipe_name(&explicit) {
-                return Err(CloudClientError::invalid_input(
-                    "invalid_recipe_name",
-                    format!(
-                        "invalid recipe name `{explicit}`: use 1-100 lowercase letters, digits, `.`, `_`, or `-`"
-                    ),
-                ));
-            }
+            validate_recipe_name(&explicit)?;
             explicit
         }
         None => infer_recipe_name(&args.dir)?,
@@ -938,10 +1008,13 @@ async fn run_versions<WOut: Write>(
         .map_err(|err| map_transport_error(&err, &[bearer_token]))?;
 
     let status = resp.status();
-    let text = resp
-        .text()
-        .await
-        .map_err(|err| map_transport_error(&err, &[bearer_token]))?;
+    let text = read_bounded_text(
+        resp,
+        MAX_API_JSON_RESPONSE_BYTES,
+        "response_too_large",
+        &[bearer_token],
+    )
+    .await?;
 
     if !status.is_success() {
         return Err(parse_gateway_http_error(status, &text, &[bearer_token]));
@@ -991,22 +1064,43 @@ async fn run_versions<WOut: Write>(
     Ok(CommandOutcome::ok())
 }
 
-fn flush_buffers(stdout_bytes: &[u8], stderr_bytes: &[u8]) {
-    if !stdout_bytes.is_empty() {
-        let stdout = io::stdout();
-        let mut handle = stdout.lock();
-        let _ = handle.write_all(stdout_bytes);
-        let _ = handle.flush();
-    }
-    if !stderr_bytes.is_empty() {
-        let stderr = io::stderr();
-        let mut handle = stderr.lock();
-        let _ = handle.write_all(stderr_bytes);
-        let _ = handle.flush();
-    }
-}
-
 fn validate_pull_destination(dest: &Path, force: bool) -> Result<(), CloudClientError> {
+    if dest.as_os_str().is_empty() {
+        return Err(CloudClientError::invalid_input(
+            "invalid_destination",
+            "destination `--into` path must not be empty",
+        ));
+    }
+
+    let dest_abs = resolve_target_path(dest)?;
+    let cwd = env::current_dir().map_err(|err| {
+        CloudClientError::general(
+            "cwd_error",
+            format!("failed to resolve current directory: {err}"),
+        )
+    })?;
+    let cwd_norm = normalize_lexical_path(&cwd);
+    if cwd_norm.starts_with(&dest_abs) {
+        return Err(CloudClientError::invalid_input(
+            "invalid_destination",
+            format!(
+                "destination `{}` resolves to the current working directory or an ancestor directory, which cannot be replaced",
+                dest.display()
+            ),
+        ));
+    }
+    if let (Ok(cwd_canon), Ok(dest_canon)) = (fs::canonicalize(&cwd), fs::canonicalize(&dest_abs))
+        && cwd_canon.starts_with(&dest_canon)
+    {
+        return Err(CloudClientError::invalid_input(
+            "invalid_destination",
+            format!(
+                "destination `{}` resolves to the current working directory or an ancestor directory, which cannot be replaced",
+                dest.display()
+            ),
+        ));
+    }
+
     match fs::symlink_metadata(dest) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -1077,6 +1171,145 @@ impl Drop for DirCleanupGuard {
     }
 }
 
+fn random_hex_suffix() -> Result<String, CloudClientError> {
+    let mut bytes = [0u8; 8];
+    getrandom::fill(&mut bytes).map_err(|err| {
+        CloudClientError::general("entropy_error", format!("failed to draw OS entropy: {err}"))
+    })?;
+    Ok(format!("{:016x}", u64::from_le_bytes(bytes)))
+}
+
+fn rename_dir_with_retry(src: &Path, dst: &Path) -> io::Result<()> {
+    match fs::rename(src, dst) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::AlreadyExists | io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            const RETRY_DELAYS_MS: [u64; 4] = [10, 25, 50, 100];
+            let mut last_err = err;
+            for delay_ms in RETRY_DELAYS_MS {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                match fs::rename(src, dst) {
+                    Ok(()) => return Ok(()),
+                    Err(retry_err)
+                        if matches!(
+                            retry_err.kind(),
+                            io::ErrorKind::AlreadyExists | io::ErrorKind::PermissionDenied
+                        ) =>
+                    {
+                        last_err = retry_err;
+                    }
+                    Err(retry_err) => return Err(retry_err),
+                }
+            }
+            Err(last_err)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn create_unique_staging_dir(parent: &Path, base_name: &str) -> Result<PathBuf, CloudClientError> {
+    for attempt in 0..64u32 {
+        let suffix = random_hex_suffix()?;
+        let candidate = parent.join(format!(".{base_name}.goodfetch-stage.{suffix}"));
+        match fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists && attempt < 63 => continue,
+            Err(err) => {
+                return Err(CloudClientError::general(
+                    "staging_io_error",
+                    format!(
+                        "failed to create staging directory `{}`: {err}",
+                        candidate.display()
+                    ),
+                ));
+            }
+        }
+    }
+    Err(CloudClientError::general(
+        "staging_io_error",
+        format!(
+            "failed to allocate a unique staging directory under `{}`",
+            parent.display()
+        ),
+    ))
+}
+
+fn move_existing_dest_to_unique_backup<F>(
+    dest_display: &Path,
+    dest_abs: &Path,
+    parent: &Path,
+    base_name: &str,
+    mut rename_fn: F,
+) -> Result<PathBuf, CloudClientError>
+where
+    F: FnMut(&Path, &Path) -> io::Result<()>,
+{
+    for attempt in 0..64u32 {
+        let suffix = random_hex_suffix()?;
+        let candidate = parent.join(format!(".{base_name}.goodfetch-bak.{suffix}"));
+        if candidate.symlink_metadata().is_ok() {
+            continue;
+        }
+        match rename_fn(dest_abs, &candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists && attempt < 63 => continue,
+            Err(err) => {
+                return Err(CloudClientError::general(
+                    "atomic_swap_error",
+                    format!(
+                        "failed to prepare destination swap for `{}`: {err}",
+                        dest_display.display()
+                    ),
+                ));
+            }
+        }
+    }
+    Err(CloudClientError::general(
+        "atomic_swap_error",
+        format!(
+            "failed to allocate a unique backup path for `{}`",
+            dest_display.display()
+        ),
+    ))
+}
+
+fn finish_swap_with_backup<F>(
+    dest_display: &Path,
+    dest_abs: &Path,
+    staging_path: &Path,
+    backup_path: &Path,
+    mut rename_fn: F,
+) -> Result<(), CloudClientError>
+where
+    F: FnMut(&Path, &Path) -> io::Result<()>,
+{
+    if let Err(swap_err) = rename_fn(staging_path, dest_abs) {
+        return match rename_fn(backup_path, dest_abs) {
+            Ok(()) => Err(CloudClientError::general(
+                "atomic_swap_error",
+                format!(
+                    "failed to move verified pull into `{}`: {swap_err}",
+                    dest_display.display()
+                ),
+            )),
+            Err(rollback_err) => Err(CloudClientError::general(
+                "atomic_swap_rollback_failed",
+                format!(
+                    "failed to move verified pull into `{}` ({swap_err}) and failed to restore previous directory ({rollback_err}); your previous directory is preserved at `{}`",
+                    dest_display.display(),
+                    backup_path.display()
+                ),
+            )),
+        };
+    }
+    Ok(())
+}
+
 fn atomic_write_extracted_tree(
     dest: &Path,
     files: &[ExtractedArchiveFile],
@@ -1112,18 +1345,7 @@ fn atomic_write_extracted_tree(
         )
     })?;
 
-    let pid = std::process::id();
-    let seq = STAGE_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let staging_path = parent.join(format!(".{base_name}.goodfetch-stage.{pid}.{seq}"));
-    fs::create_dir(&staging_path).map_err(|err| {
-        CloudClientError::general(
-            "staging_io_error",
-            format!(
-                "failed to create staging directory `{}`: {err}",
-                staging_path.display()
-            ),
-        )
-    })?;
+    let staging_path = create_unique_staging_dir(parent, base_name)?;
     let mut staging_guard = DirCleanupGuard::new(staging_path.clone());
 
     for file in files {
@@ -1155,31 +1377,24 @@ fn atomic_write_extracted_tree(
     validate_pull_destination(&dest_abs, force)?;
 
     if dest_abs.exists() {
-        let backup_path = parent.join(format!(".{base_name}.goodfetch-bak.{pid}.{seq}"));
-        let _ = fs::remove_dir_all(&backup_path);
-        fs::rename(&dest_abs, &backup_path).map_err(|err| {
-            CloudClientError::general(
-                "atomic_swap_error",
-                format!(
-                    "failed to prepare destination swap for `{}`: {err}",
-                    dest.display()
-                ),
-            )
-        })?;
-        if let Err(swap_err) = fs::rename(&staging_path, &dest_abs) {
-            let _ = fs::rename(&backup_path, &dest_abs);
-            return Err(CloudClientError::general(
-                "atomic_swap_error",
-                format!(
-                    "failed to move verified pull into `{}`: {swap_err}",
-                    dest.display()
-                ),
-            ));
-        }
+        let backup_path = move_existing_dest_to_unique_backup(
+            dest,
+            &dest_abs,
+            parent,
+            base_name,
+            rename_dir_with_retry,
+        )?;
+        finish_swap_with_backup(
+            dest,
+            &dest_abs,
+            &staging_path,
+            &backup_path,
+            rename_dir_with_retry,
+        )?;
         staging_guard.disarm();
         let _ = fs::remove_dir_all(&backup_path);
     } else {
-        fs::rename(&staging_path, &dest_abs).map_err(|err| {
+        rename_dir_with_retry(&staging_path, &dest_abs).map_err(|err| {
             CloudClientError::general(
                 "atomic_swap_error",
                 format!(
@@ -1192,6 +1407,20 @@ fn atomic_write_extracted_tree(
     }
 
     Ok(())
+}
+
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other),
+        }
+    }
+    normalized
 }
 
 fn resolve_target_path(path: &Path) -> Result<PathBuf, CloudClientError> {
@@ -1207,34 +1436,144 @@ fn resolve_target_path(path: &Path) -> Result<PathBuf, CloudClientError> {
             })?
             .join(path)
     };
-    let mut normalized = PathBuf::new();
-    for comp in joined.components() {
-        match comp {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                normalized.pop();
-            }
-            other => normalized.push(other),
+    Ok(normalize_lexical_path(&joined))
+}
+
+fn has_recipe_manifest(dir: &Path) -> bool {
+    dir.join(RECIPE_MANIFEST_FILE).is_file() || dir.join(CLOUD_MANIFEST_FILE).is_file()
+}
+
+fn format_relative_recipe_path(root: &Path, dir: &Path) -> String {
+    let rel = dir.strip_prefix(root).unwrap_or(dir);
+    let text = rel.display().to_string();
+    if text.is_empty() {
+        ".".to_owned()
+    } else {
+        text
+    }
+}
+
+fn prompt_monorepo_selection<RIn: BufRead, WErr: Write>(
+    root: &Path,
+    discovered: &[PathBuf],
+    mut stdin: RIn,
+    stderr: &mut WErr,
+) -> Result<Vec<PathBuf>, CloudClientError> {
+    let _ = writeln!(stderr, "Multiple Recipes found under `{}`:", root.display());
+    for (idx, dir) in discovered.iter().enumerate() {
+        let rel = format_relative_recipe_path(root, dir);
+        let _ = writeln!(stderr, "  {}. {rel}", idx + 1);
+    }
+    let _ = write!(
+        stderr,
+        "Select Recipes to push (comma-separated numbers, `all`, or empty to cancel): "
+    );
+    let _ = stderr.flush();
+
+    let mut line = String::new();
+    stdin.read_line(&mut line).map_err(|err| {
+        CloudClientError::general(
+            "selection_read_error",
+            format!("failed to read Recipe selection from stdin: {err}"),
+        )
+    })?;
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return Err(CloudClientError::timeout(
+            "push_cancelled",
+            "push cancelled: no Recipes selected",
+        ));
+    }
+    if trimmed.eq_ignore_ascii_case("all") {
+        return Ok(discovered.to_vec());
+    }
+
+    let mut chosen = Vec::new();
+    let mut seen = Vec::new();
+    for token in trimmed.split(',') {
+        let item = token.trim();
+        let Ok(number) = item.parse::<usize>() else {
+            return Err(CloudClientError::invalid_input(
+                "invalid_selection",
+                format!(
+                    "invalid Recipe selection `{item}`; enter comma-separated numbers between 1 and {} or `all`",
+                    discovered.len()
+                ),
+            ));
+        };
+        if number == 0 || number > discovered.len() {
+            return Err(CloudClientError::invalid_input(
+                "invalid_selection",
+                format!(
+                    "selection `{number}` is out of range; enter numbers between 1 and {} or `all`",
+                    discovered.len()
+                ),
+            ));
+        }
+        let idx = number - 1;
+        if !seen.contains(&idx) {
+            seen.push(idx);
+            chosen.push(discovered[idx].clone());
         }
     }
-    Ok(normalized)
+    if chosen.is_empty() {
+        return Err(CloudClientError::timeout(
+            "push_cancelled",
+            "push cancelled: no Recipes selected",
+        ));
+    }
+    Ok(chosen)
 }
 
 fn infer_recipe_name(dir: &Path) -> Result<String, CloudClientError> {
     for manifest_name in [RECIPE_MANIFEST_FILE, CLOUD_MANIFEST_FILE] {
         let path = dir.join(manifest_name);
-        if let Ok(text) = fs::read_to_string(&path)
-            && let Ok(doc) = Document::parse(text)
-            && let Some(name) = doc.get("name").and_then(|item| item.as_str())
-        {
-            let trimmed = name.trim();
-            if is_valid_recipe_name(trimmed) {
-                return Ok(trimmed.to_owned());
+        let raw = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+                return Err(CloudClientError::invalid_input(
+                    "invalid_manifest",
+                    format!(
+                        "manifest `{manifest_name}` in `{}` is not valid UTF-8: {err}",
+                        dir.display()
+                    ),
+                ));
             }
-            return Err(CloudClientError::invalid_input(
-                "invalid_recipe_name",
-                format!("manifest `{manifest_name}` declares invalid recipe name `{trimmed}`"),
-            ));
+            Err(err) => {
+                return Err(CloudClientError::general(
+                    "manifest_read_error",
+                    format!("failed to read manifest `{}`: {err}", path.display()),
+                ));
+            }
+        };
+        let stripped = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+        let doc = Document::parse(stripped).map_err(|err| {
+            CloudClientError::invalid_input(
+                "invalid_manifest",
+                format!(
+                    "failed to parse `{manifest_name}` in `{}`: {err}",
+                    dir.display()
+                ),
+            )
+        })?;
+        if let Some(name_item) = doc.get("name") {
+            let Some(name) = name_item.as_str() else {
+                return Err(CloudClientError::invalid_input(
+                    "invalid_manifest",
+                    format!(
+                        "manifest `{manifest_name}` declares a non-string `name` field; set `name = \"...\"`"
+                    ),
+                ));
+            };
+            let trimmed = name.trim();
+            validate_recipe_name(trimmed).map_err(|_| {
+                CloudClientError::invalid_input(
+                    "invalid_recipe_name",
+                    format!("manifest `{manifest_name}` declares invalid recipe name `{trimmed}`"),
+                )
+            })?;
+            return Ok(trimmed.to_owned());
         }
     }
 
@@ -1274,7 +1613,7 @@ fn discover_recipe_dirs_recursive(
     dir: &Path,
     found: &mut Vec<PathBuf>,
 ) -> Result<(), CloudClientError> {
-    if dir.join(RECIPE_MANIFEST_FILE).is_file() || dir.join(CLOUD_MANIFEST_FILE).is_file() {
+    if has_recipe_manifest(dir) {
         found.push(dir.to_path_buf());
         return Ok(());
     }
@@ -1303,18 +1642,19 @@ fn discover_recipe_dirs_recursive(
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if matches!(
-            name_str,
-            ".git"
-                | "node_modules"
-                | ".venv"
-                | "venv"
-                | "__pycache__"
-                | "target"
-                | "dist"
-                | "build"
-                | "storage"
-        ) {
+        if is_git_metadata_path(name_str)
+            || matches!(
+                name_str,
+                "node_modules"
+                    | ".venv"
+                    | "venv"
+                    | "__pycache__"
+                    | "target"
+                    | "dist"
+                    | "build"
+                    | "storage"
+            )
+        {
             continue;
         }
         subdirs.push(entry.path());
@@ -1326,71 +1666,52 @@ fn discover_recipe_dirs_recursive(
     Ok(())
 }
 
-/// Parses a structured Gateway HTTP error JSON envelope into a redacted [`CloudClientError`].
-pub fn parse_gateway_http_error(
-    status: reqwest::StatusCode,
-    body: &str,
-    secrets: &[&str],
-) -> CloudClientError {
-    let exit_code = exit_code_for_http_status(status);
-    if let Ok(env) = serde_json::from_str::<GatewayErrorEnvelope>(body) {
-        let mut msg = env.message;
-        if let Some(reason) = env.reason {
-            msg.push_str(&format!(" (reason: {reason})"));
-        }
-        if let Some(paths) = env.paths
-            && !paths.is_empty()
-        {
-            msg.push_str(&format!(" [paths: {}]", paths.join(", ")));
-        }
-        if let (Some(expected), Some(computed)) = (env.expected, env.computed) {
-            msg.push_str(&format!(" [expected: {expected}, computed: {computed}]"));
-        }
-        if let (Some(size_bytes), Some(most)) = (env.size_bytes, env.most) {
-            msg.push_str(&format!(" [{size_bytes} bytes > {most} bytes]"));
-        }
-        if let Some(issues) = env.issues
-            && !issues.is_empty()
-        {
-            let formatted: Vec<String> = issues
-                .into_iter()
-                .map(|issue| {
-                    let loc = issue
-                        .file
-                        .or(issue.path)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| "package".to_owned());
-                    format!("{loc}: {}", issue.message)
-                })
-                .collect();
-            msg.push_str(&format!(" [{}]", formatted.join("; ")));
-        }
-        if let Some(retry_ms) = env.retry_after_ms {
-            msg.push_str(&format!(" (retry after {retry_ms} ms)"));
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-        let code = match env.error.as_str() {
-            "unauthorized" | "token_refused" => "unauthorized",
-            "forbidden" => "forbidden",
-            "version_not_found" => "version_not_found",
-            "parent_conflict" => "parent_conflict",
-            "archive_too_large" => "archive_too_large",
-            "ignored_files_refused" => "ignored_files_refused",
-            "digest_mismatch" => "digest_mismatch",
-            "arrival_refused" => "arrival_refused",
-            "rate_limited" => "rate_limited",
-            _ => "gateway_error",
-        };
-        return CloudClientError::new(code, redact_secrets(&msg, secrets), exit_code);
+    #[test]
+    fn finish_swap_with_backup_surfaces_backup_path_when_rollback_also_fails() {
+        let dest = Path::new("/tmp/my-recipe");
+        let staging = Path::new("/tmp/.my-recipe.goodfetch-stage.1234");
+        let backup = Path::new("/tmp/.my-recipe.goodfetch-bak.5678");
+        let err = finish_swap_with_backup(dest, dest, staging, backup, |_src, _dst| {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "simulated rename failure",
+            ))
+        })
+        .expect_err("both swap and rollback fail");
+        assert_eq!(err.error_code(), "atomic_swap_rollback_failed");
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&backup.display().to_string()),
+            "rollback failure must report preserved backup path: {msg}"
+        );
     }
 
-    CloudClientError::new(
-        "gateway_error",
-        format!(
-            "gateway request failed (HTTP {}): {}",
-            status.as_u16(),
-            redact_secrets(body.trim(), secrets)
-        ),
-        exit_code,
-    )
+    #[test]
+    fn finish_swap_with_backup_restores_backup_when_staging_rename_fails() {
+        let dest = Path::new("/tmp/my-recipe");
+        let staging = Path::new("/tmp/.my-recipe.goodfetch-stage.1234");
+        let backup = Path::new("/tmp/.my-recipe.goodfetch-bak.5678");
+        let mut calls = Vec::new();
+        let err = finish_swap_with_backup(dest, dest, staging, backup, |src, dst| {
+            calls.push((src.to_path_buf(), dst.to_path_buf()));
+            if src == staging {
+                Err(io::Error::other("swap failed"))
+            } else {
+                Ok(())
+            }
+        })
+        .expect_err("swap failed");
+        assert_eq!(err.error_code(), "atomic_swap_error");
+        assert_eq!(
+            calls,
+            vec![
+                (staging.to_path_buf(), dest.to_path_buf()),
+                (backup.to_path_buf(), dest.to_path_buf()),
+            ]
+        );
+    }
 }

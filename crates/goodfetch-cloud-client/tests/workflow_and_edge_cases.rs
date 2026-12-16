@@ -1,3 +1,5 @@
+mod common;
+
 use std::collections::HashMap;
 use std::fs;
 use std::io::Cursor;
@@ -5,10 +7,13 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use common::{
+    VALID_TOKEN_A, make_ctx, read_http_request as read_req, write_http_response as write_resp,
+};
 use goodfetch_cloud_client::api::{ApiArgs, dispatch_api_with_io};
 use goodfetch_cloud_client::auth::{
-    CiOidcProviderEnv, LoginArgs, WhoamiArgs, dispatch_login, dispatch_whoami, exchange_ci_oidc,
-    login_device_with_hook, login_pkce_with_hook,
+    CiOidcProviderEnv, LoginArgs, WhoamiArgs, dispatch_login_with_io, dispatch_whoami_with_io,
+    exchange_ci_oidc, login_device_with_hook, login_pkce_with_hook,
 };
 use goodfetch_cloud_client::http::build_http_client;
 use goodfetch_cloud_client::profiles::{
@@ -16,111 +21,21 @@ use goodfetch_cloud_client::profiles::{
     dispatch_auth_with_io, vault_token_key,
 };
 use goodfetch_cloud_client::registry::{
-    PullArgs, PushArgs, dispatch_pull_with_io, dispatch_push_with_io,
+    PullArgs, PushArgs, dispatch_pull_with_io, dispatch_push_with_io, dispatch_push_with_stdio,
 };
 use goodfetch_cloud_client::secret::{
     SecretAction, SecretArgs, SecretSetArgs, dispatch_secret_with_io, set_secret_from_reader,
 };
 use goodfetch_core::archive::{MAX_COMPRESSED_ARCHIVE_BYTES, write_version_archive};
 use goodfetch_core::digest::{DigestInputFile, recipe_tree_digest};
-use goodfetch_core::{CliContext, ConfigPaths, CredentialStoreMode, ExitCode, OutputMode};
+use goodfetch_core::{ConfigPaths, CredentialStoreMode, ExitCode, OutputMode};
 use goodfetch_vault::{Namespace, Vault, VaultOpenOptions};
 use secrecy::SecretString;
 use tempfile::TempDir;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use url::Url;
 
-const VALID_TOKEN_A: &str = "gft_0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcd0omAup";
 const FIXTURE_COMMIT: &str = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
-
-struct CapturedReq {
-    method: String,
-    target: String,
-    headers: HashMap<String, String>,
-}
-
-async fn read_req(stream: &mut tokio::net::TcpStream) -> Option<CapturedReq> {
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 8192];
-    let header_end = loop {
-        let n = stream.read(&mut chunk).await.ok()?;
-        if n == 0 {
-            return None;
-        }
-        buf.extend_from_slice(&chunk[..n]);
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos;
-        }
-    };
-    let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
-    let mut lines = head.lines();
-    let req_line = lines.next()?;
-    let mut parts = req_line.split_whitespace();
-    let method = parts.next()?.to_owned();
-    let target = parts.next()?.to_owned();
-    let mut headers = HashMap::new();
-    let mut content_len = 0usize;
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            let key = k.trim().to_ascii_lowercase();
-            let val = v.trim().to_owned();
-            if key == "content-length" {
-                content_len = val.parse::<usize>().unwrap_or(0);
-            }
-            headers.insert(key, val);
-        }
-    }
-    let body_start = header_end + 4;
-    while buf.len() < body_start + content_len {
-        let n = stream.read(&mut chunk).await.ok()?;
-        if n == 0 {
-            break;
-        }
-        buf.extend_from_slice(&chunk[..n]);
-    }
-    Some(CapturedReq {
-        method,
-        target,
-        headers,
-    })
-}
-
-async fn write_resp(
-    stream: &mut tokio::net::TcpStream,
-    status: &str,
-    extra_headers: &[(&str, &str)],
-    body: &[u8],
-) {
-    let mut resp = format!(
-        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n",
-        body.len()
-    );
-    for (k, v) in extra_headers {
-        resp.push_str(&format!("{k}: {v}\r\n"));
-    }
-    resp.push_str("\r\n");
-    let _ = stream.write_all(resp.as_bytes()).await;
-    let _ = stream.write_all(body).await;
-}
-
-fn make_ctx(
-    dir: &TempDir,
-    output: OutputMode,
-    store: CredentialStoreMode,
-    profile: Option<&str>,
-    token: Option<&str>,
-) -> CliContext {
-    CliContext::new(
-        ConfigPaths::from_dir(dir.path()),
-        output,
-        store,
-        None,
-        profile.map(str::to_owned),
-        token.map(|t| SecretString::from(t.to_owned())),
-        "0.1.0-test",
-    )
-}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pull_not_in_repository_json_matches_exact_ci_workflow_contract_on_204_and_200_with_and_without_base_commit()
@@ -234,6 +149,7 @@ async fn pull_not_in_repository_json_matches_exact_ci_workflow_contract_on_204_a
         PullArgs {
             recipe: "shop".to_owned(),
             version_ref: None,
+            version: None,
             not_in_repository: true,
             into: Some(work.path().join("pull-204")),
             force: false,
@@ -259,6 +175,7 @@ async fn pull_not_in_repository_json_matches_exact_ci_workflow_contract_on_204_a
         PullArgs {
             recipe: "shop".to_owned(),
             version_ref: None,
+            version: None,
             not_in_repository: true,
             into: Some(into2.clone()),
             force: false,
@@ -286,6 +203,7 @@ async fn pull_not_in_repository_json_matches_exact_ci_workflow_contract_on_204_a
         PullArgs {
             recipe: "shop".to_owned(),
             version_ref: None,
+            version: None,
             not_in_repository: true,
             into: Some(into3),
             force: false,
@@ -311,6 +229,7 @@ async fn pull_not_in_repository_json_matches_exact_ci_workflow_contract_on_204_a
         PullArgs {
             recipe: "shop".to_owned(),
             version_ref: Some(digest.clone()),
+            version: None,
             not_in_repository: false,
             into: Some(work.path().join("pull-trial")),
             force: false,
@@ -359,6 +278,7 @@ async fn push_warns_storage_on_stderr_keeps_stdout_strict_7_key_json_supports_al
             let (mut stream, _) = listener.accept().await.expect("accept all");
             let req = read_req(&mut stream).await.expect("req");
             assert_eq!(req.target, format!("/v1/recipes/{expected_name}/versions"));
+            assert!(!req.body.is_empty(), "push body must contain ZIP bytes");
             let digest = req.headers["x-goodfetch-digest"].clone();
             let body = serde_json::json!({
                 "recipe": expected_name,
@@ -639,14 +559,21 @@ async fn auth_list_switch_rename_never_touch_vault_and_rename_preserves_whoami_v
         None,
         None,
     );
-    let who = dispatch_whoami(
+    let mut who_out = Vec::new();
+    let mut who_err = Vec::new();
+    let who = dispatch_whoami_with_io(
         WhoamiArgs {
             dashboard_url: Some(dash_origin),
         },
         &file_ctx,
+        &mut who_out,
+        &mut who_err,
     )
     .await;
     assert_eq!(who.exit_code, ExitCode::Success);
+    assert!(who_err.is_empty());
+    let who_json: serde_json::Value = serde_json::from_slice(&who_out).expect("whoami json");
+    assert_eq!(who_json["profile"], "prod");
     server.await.expect("server done");
 }
 
@@ -764,21 +691,28 @@ async fn login_and_oidc_error_cases_return_semantic_exit_codes() {
         None,
         Some(VALID_TOKEN_A),
     );
-    let conflict = dispatch_login(
+    let mut conflict_out = Vec::new();
+    let mut conflict_err = Vec::new();
+    let conflict = dispatch_login_with_io(
         LoginArgs {
             device: true,
             oidc: false,
             pipeline: None,
-            print_token: false,
             no_browser: false,
             dashboard_url: None,
             gateway_url: None,
             timeout: 10,
         },
         &conflict_ctx,
+        &mut conflict_out,
+        &mut conflict_err,
     )
     .await;
     assert_eq!(conflict.exit_code, ExitCode::Auth);
+    assert!(conflict_err.is_empty());
+    let conflict_json: serde_json::Value =
+        serde_json::from_slice(&conflict_out).expect("conflict json");
+    assert_eq!(conflict_json["error"]["code"], "token_login_conflict");
 
     // 2. PKCE state mismatch fails with ExitCode::Auth (2)
     let clean_ctx = make_ctx(
@@ -967,4 +901,424 @@ async fn login_and_oidc_error_cases_return_semantic_exit_codes() {
     assert_eq!(ok_gl.credential_expose(), valid_pass);
 
     gw_srv.await.expect("gw srv");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn push_validates_manifests_bom_labels_and_human_build_status_labels() {
+    let cfg = TempDir::new().expect("cfg");
+    let ctx_json = make_ctx(
+        &cfg,
+        OutputMode::Json,
+        CredentialStoreMode::File,
+        None,
+        Some(VALID_TOKEN_A),
+    );
+    let ctx_human = make_ctx(
+        &cfg,
+        OutputMode::Human,
+        CredentialStoreMode::File,
+        None,
+        Some(VALID_TOKEN_A),
+    );
+
+    // 1. Malformed TOML manifest MUST fail with `invalid_manifest` instead of falling back to dir name
+    let bad_toml_dir = TempDir::new().expect("bad toml");
+    fs::write(
+        bad_toml_dir.path().join("goodfetch-recipe.toml"),
+        "name = [unterminated",
+    )
+    .expect("write");
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let res_bad = dispatch_push_with_io(
+        PushArgs {
+            recipe: None,
+            dir: bad_toml_dir.path().to_path_buf(),
+            all: false,
+            commit: None,
+            labels: Vec::new(),
+            hold_back: false,
+            force: false,
+            parent: None,
+            no_wait: false,
+            gateway_url: Some("http://127.0.0.1:1".to_owned()),
+        },
+        &ctx_json,
+        &mut out,
+        &mut err,
+    )
+    .await;
+    assert_eq!(res_bad.exit_code, ExitCode::InvalidInput);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&out).expect("json")["error"]["code"],
+        "invalid_manifest"
+    );
+
+    // 2. Non-string `name = 123` MUST fail with `invalid_manifest`
+    let bad_name_dir = TempDir::new().expect("bad name");
+    fs::write(
+        bad_name_dir.path().join("goodfetch-recipe.toml"),
+        "name = 123\n",
+    )
+    .expect("write");
+    out.clear();
+    let res_non_str = dispatch_push_with_io(
+        PushArgs {
+            recipe: None,
+            dir: bad_name_dir.path().to_path_buf(),
+            all: false,
+            commit: None,
+            labels: Vec::new(),
+            hold_back: false,
+            force: false,
+            parent: None,
+            no_wait: false,
+            gateway_url: Some("http://127.0.0.1:1".to_owned()),
+        },
+        &ctx_json,
+        &mut out,
+        &mut err,
+    )
+    .await;
+    assert_eq!(res_non_str.exit_code, ExitCode::InvalidInput);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&out).expect("json")["error"]["code"],
+        "invalid_manifest"
+    );
+
+    // 3. Invalid `--label` values fail fast before any HTTP call
+    let valid_dir = TempDir::new().expect("valid");
+    // Include UTF-8 BOM `\u{feff}` to prove BOM manifests parse cleanly!
+    fs::write(
+        valid_dir.path().join("goodfetch-recipe.toml"),
+        "\u{feff}version = \"0.1\"\nname = \"bom-recipe\"\n",
+    )
+    .expect("write bom");
+
+    for bad_labels in [
+        vec!["".to_owned()],
+        vec!["a,b".to_owned()],
+        vec!["a".repeat(101)],
+        (0..11).map(|i| format!("l{i}")).collect::<Vec<_>>(),
+        vec!["café".to_owned()],
+    ] {
+        out.clear();
+        let res = dispatch_push_with_io(
+            PushArgs {
+                recipe: None,
+                dir: valid_dir.path().to_path_buf(),
+                all: false,
+                commit: None,
+                labels: bad_labels.clone(),
+                hold_back: false,
+                force: false,
+                parent: None,
+                no_wait: false,
+                gateway_url: Some("http://127.0.0.1:1".to_owned()),
+            },
+            &ctx_json,
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert_eq!(
+            res.exit_code,
+            ExitCode::InvalidInput,
+            "invalid labels {bad_labels:?} must fail with InvalidInput"
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&out).expect("json")["error"]["code"],
+            "invalid_label"
+        );
+    }
+
+    // 4. BOM manifest succeeds AND Human push status distinguishes held-back vs awaiting-build vs failed
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind gw");
+    let gw_origin = format!("http://{}", listener.local_addr().expect("addr"));
+    let srv = tokio::spawn(async move {
+        for build_state in ["not_required", "not_built", "failed"] {
+            let (mut s, _) = listener.accept().await.expect("accept");
+            let req = read_req(&mut s).await.expect("req");
+            assert_eq!(req.target, "/v1/recipes/bom-recipe/versions");
+            let digest = req.headers["x-goodfetch-digest"].clone();
+            let body = serde_json::json!({
+                "recipe": "bom-recipe",
+                "digest": digest,
+                "current": false,
+                "waits": null,
+                "build": { "state": build_state },
+                "warnings": [],
+                "again": false
+            })
+            .to_string();
+            write_resp(
+                &mut s,
+                "201 Created",
+                &[("Content-Type", "application/json")],
+                body.as_bytes(),
+            )
+            .await;
+        }
+    });
+
+    for (hold_back, expected_status) in [
+        (true, "status=stored (held back)"),
+        (false, "status=stored (awaiting build)"),
+        (false, "status=stored (build failed)"),
+    ] {
+        let mut h_out = Vec::new();
+        let mut h_err = Vec::new();
+        let res = dispatch_push_with_io(
+            PushArgs {
+                recipe: None,
+                dir: valid_dir.path().to_path_buf(),
+                all: false,
+                commit: None,
+                labels: Vec::new(),
+                hold_back,
+                force: false,
+                parent: None,
+                no_wait: false,
+                gateway_url: Some(gw_origin.clone()),
+            },
+            &ctx_human,
+            &mut h_out,
+            &mut h_err,
+        )
+        .await;
+        assert_eq!(res.exit_code, ExitCode::Success);
+        let text = String::from_utf8(h_out).expect("utf8");
+        assert!(
+            text.contains(expected_status),
+            "expected `{expected_status}` in `{text}`"
+        );
+    }
+
+    srv.await.expect("srv");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn push_monorepo_guards_non_tty_supports_interactive_multiselect_and_skips_case_insensitive_git()
+ {
+    let mono = TempDir::new().expect("mono");
+    let r_a = mono.path().join("recipes/alpha");
+    let r_b = mono.path().join("recipes/beta");
+    let fake_git = mono.path().join(".GIT/fake-recipe");
+    fs::create_dir_all(&r_a).expect("mkdir a");
+    fs::create_dir_all(&r_b).expect("mkdir b");
+    fs::create_dir_all(&fake_git).expect("mkdir .GIT");
+    fs::write(
+        r_a.join("goodfetch-recipe.toml"),
+        "version = \"0.1\"\nname = \"alpha\"\n",
+    )
+    .expect("a");
+    fs::write(
+        r_b.join("goodfetch-recipe.toml"),
+        "version = \"0.1\"\nname = \"beta\"\n",
+    )
+    .expect("b");
+    fs::write(
+        fake_git.join("goodfetch-recipe.toml"),
+        "version = \"0.1\"\nname = \"evil-git\"\n",
+    )
+    .expect("git");
+
+    let cfg = TempDir::new().expect("cfg");
+    let ctx_json = make_ctx(
+        &cfg,
+        OutputMode::Json,
+        CredentialStoreMode::File,
+        None,
+        Some(VALID_TOKEN_A),
+    );
+    let ctx_human = make_ctx(
+        &cfg,
+        OutputMode::Human,
+        CredentialStoreMode::File,
+        None,
+        Some(VALID_TOKEN_A),
+    );
+
+    // 1. Non-TTY / `--json` fails fast with `monorepo_selection_required` (and ignores `.GIT/`)
+    for ctx_ref in [&ctx_json, &ctx_human] {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let res = dispatch_push_with_stdio(
+            PushArgs {
+                recipe: None,
+                dir: mono.path().to_path_buf(),
+                all: false,
+                commit: None,
+                labels: Vec::new(),
+                hold_back: false,
+                force: false,
+                parent: None,
+                no_wait: false,
+                gateway_url: Some("http://127.0.0.1:1".to_owned()),
+            },
+            ctx_ref,
+            Cursor::new(b""),
+            false,
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert_eq!(res.exit_code, ExitCode::InvalidInput);
+        let msg = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out),
+            String::from_utf8_lossy(&err)
+        );
+        assert!(msg.contains("monorepo_selection_required"));
+        assert!(msg.contains("--all"));
+        assert!(msg.contains("--dir"));
+        assert!(!msg.contains("evil-git"), ".GIT must be ignored: {msg}");
+    }
+
+    // 2. Interactive TTY empty input cancels cleanly
+    {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let res = dispatch_push_with_stdio(
+            PushArgs {
+                recipe: None,
+                dir: mono.path().to_path_buf(),
+                all: false,
+                commit: None,
+                labels: Vec::new(),
+                hold_back: false,
+                force: false,
+                parent: None,
+                no_wait: false,
+                gateway_url: Some("http://127.0.0.1:1".to_owned()),
+            },
+            &ctx_human,
+            Cursor::new(b"\n"),
+            true,
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert_eq!(res.exit_code, ExitCode::Timeout);
+        assert!(String::from_utf8_lossy(&err).contains("push_cancelled"));
+    }
+
+    // 3. Interactive TTY invalid selection fails cleanly
+    {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let res = dispatch_push_with_stdio(
+            PushArgs {
+                recipe: None,
+                dir: mono.path().to_path_buf(),
+                all: false,
+                commit: None,
+                labels: Vec::new(),
+                hold_back: false,
+                force: false,
+                parent: None,
+                no_wait: false,
+                gateway_url: Some("http://127.0.0.1:1".to_owned()),
+            },
+            &ctx_human,
+            Cursor::new(b"99\n"),
+            true,
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert_eq!(res.exit_code, ExitCode::InvalidInput);
+        assert!(String::from_utf8_lossy(&err).contains("invalid_selection"));
+    }
+
+    // 4. Interactive TTY selecting `"2\n"` pushes ONLY `beta`, and `"all\n"` pushes `alpha` + `beta`
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind gw");
+    let gw_origin = format!("http://{}", listener.local_addr().expect("addr"));
+    let srv = tokio::spawn(async move {
+        for expected in ["beta", "alpha", "beta"] {
+            let (mut s, _) = listener.accept().await.expect("accept");
+            let req = read_req(&mut s).await.expect("req");
+            assert_eq!(req.target, format!("/v1/recipes/{expected}/versions"));
+            let digest = req.headers["x-goodfetch-digest"].clone();
+            let body = serde_json::json!({
+                "recipe": expected,
+                "digest": digest,
+                "current": true,
+                "waits": null,
+                "build": { "state": "not_required" },
+                "warnings": [],
+                "again": false
+            })
+            .to_string();
+            write_resp(
+                &mut s,
+                "201 Created",
+                &[("Content-Type", "application/json")],
+                body.as_bytes(),
+            )
+            .await;
+        }
+    });
+
+    // Subset selection "2\n"
+    {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let res = dispatch_push_with_stdio(
+            PushArgs {
+                recipe: None,
+                dir: mono.path().to_path_buf(),
+                all: false,
+                commit: None,
+                labels: Vec::new(),
+                hold_back: false,
+                force: false,
+                parent: None,
+                no_wait: false,
+                gateway_url: Some(gw_origin.clone()),
+            },
+            &ctx_human,
+            Cursor::new(b"2\n"),
+            true,
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert_eq!(res.exit_code, ExitCode::Success);
+        let out_text = String::from_utf8(out).expect("utf8");
+        assert!(out_text.contains("`beta`"));
+        assert!(!out_text.contains("`alpha`"));
+    }
+
+    // All selection "all\n"
+    {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let res = dispatch_push_with_stdio(
+            PushArgs {
+                recipe: None,
+                dir: mono.path().to_path_buf(),
+                all: false,
+                commit: None,
+                labels: Vec::new(),
+                hold_back: false,
+                force: false,
+                parent: None,
+                no_wait: false,
+                gateway_url: Some(gw_origin),
+            },
+            &ctx_human,
+            Cursor::new(b"all\n"),
+            true,
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert_eq!(res.exit_code, ExitCode::Success);
+        let out_text = String::from_utf8(out).expect("utf8");
+        assert!(out_text.contains("`alpha`"));
+        assert!(out_text.contains("`beta`"));
+    }
+
+    srv.await.expect("srv");
 }

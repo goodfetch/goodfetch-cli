@@ -1,14 +1,17 @@
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::time::Duration;
 
+use goodfetch_core::archive::MAX_COMPRESSED_ARCHIVE_BYTES;
 use goodfetch_core::{CliContext, ConfigPaths, ExitCode};
 use goodfetch_telemetry::{TELEMETRY_MODE_HEADER, record_telemetry_mode_header};
 use goodfetch_vault::{AgeCredentials, Namespace, Vault, VaultError, VaultOpenOptions};
 use reqwest::header::HeaderMap;
 use secrecy::{ExposeSecret, SecretString};
+use serde::Deserialize;
 use thiserror::Error;
+use zeroize::Zeroizing;
 
-use crate::auth::{CiOidcProviderEnv, detect_ci_oidc_env, exchange_ci_oidc};
+use crate::auth::{detect_ci_oidc_env, exchange_ci_oidc};
 use crate::dpop::DpopError;
 use crate::profiles::{
     ProfileError, ProfileRecord, ProfilesFile, resolve_dashboard_url, resolve_gateway_url,
@@ -21,6 +24,14 @@ use crate::token::{
 
 /// Default request timeout for standard Dashboard and Gateway HTTP requests.
 pub const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Maximum response body size accepted for JSON, OAuth, OIDC, and error endpoints (1 MiB).
+pub const MAX_API_JSON_RESPONSE_BYTES: u64 = 1024 * 1024;
+
+/// Maximum response body size accepted for binary/API download endpoints (50 MB).
+pub const MAX_API_RESPONSE_BYTES: u64 = MAX_COMPRESSED_ARCHIVE_BYTES;
+
+const MAX_PREALLOC_RESPONSE_BYTES: usize = 256 * 1024;
 
 /// Unified error type across Goodfetch Cloud client operations, mapped to semantic CLI exit codes.
 #[derive(Debug, Error)]
@@ -145,6 +156,106 @@ pub fn map_transport_error(err: &reqwest::Error, secrets: &[&str]) -> CloudClien
     }
 }
 
+/// Streams an HTTP response body into memory while enforcing a strict byte ceiling.
+///
+/// Fails fast when `Content-Length` already exceeds `max_bytes` and caps pre-allocation so a
+/// lying header cannot reserve excessive memory before the peer streams real bytes.
+pub async fn read_bounded_bytes(
+    mut resp: reqwest::Response,
+    max_bytes: u64,
+    error_code: &'static str,
+    secrets: &[&str],
+) -> Result<Vec<u8>, CloudClientError> {
+    if let Some(declared) = resp.content_length()
+        && declared > max_bytes
+    {
+        return Err(CloudClientError::general(
+            error_code,
+            format!("server response exceeds maximum allowed size of {max_bytes} bytes"),
+        ));
+    }
+    let max_usize = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+    let initial_cap = resp
+        .content_length()
+        .and_then(|n| usize::try_from(n).ok())
+        .map_or(0, |n| n.min(max_usize).min(MAX_PREALLOC_RESPONSE_BYTES));
+    let mut buf = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|err| map_transport_error(&err, secrets))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_usize {
+            return Err(CloudClientError::general(
+                error_code,
+                format!("server response exceeds maximum allowed size of {max_bytes} bytes"),
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+/// Streams an HTTP response body as lossy UTF-8 text while enforcing a strict byte ceiling.
+pub async fn read_bounded_text(
+    resp: reqwest::Response,
+    max_bytes: u64,
+    error_code: &'static str,
+    secrets: &[&str],
+) -> Result<String, CloudClientError> {
+    let bytes = read_bounded_bytes(resp, max_bytes, error_code, secrets).await?;
+    Ok(match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+    })
+}
+
+/// Streams a secret-bearing HTTP response body (OAuth/OIDC token payloads) into a zeroizing buffer
+/// while enforcing a strict byte ceiling.
+pub async fn read_bounded_secret_text(
+    mut resp: reqwest::Response,
+    max_bytes: u64,
+    error_code: &'static str,
+    secrets: &[&str],
+) -> Result<Zeroizing<String>, CloudClientError> {
+    if let Some(declared) = resp.content_length()
+        && declared > max_bytes
+    {
+        return Err(CloudClientError::general(
+            error_code,
+            format!("server response exceeds maximum allowed size of {max_bytes} bytes"),
+        ));
+    }
+    let max_usize = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+    let initial_cap = resp
+        .content_length()
+        .and_then(|n| usize::try_from(n).ok())
+        .map_or(0, |n| n.min(max_usize).min(MAX_PREALLOC_RESPONSE_BYTES));
+    let mut buf = Zeroizing::new(Vec::with_capacity(initial_cap));
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|err| map_transport_error(&err, secrets))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_usize {
+            return Err(CloudClientError::general(
+                error_code,
+                format!("server response exceeds maximum allowed size of {max_bytes} bytes"),
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    let owned = std::mem::take(&mut *buf);
+    Ok(match String::from_utf8(owned) {
+        Ok(text) => Zeroizing::new(text),
+        Err(err) => {
+            let lossy = Zeroizing::new(String::from_utf8_lossy(err.as_bytes()).into_owned());
+            let _zeroized_raw = Zeroizing::new(err.into_bytes());
+            lossy
+        }
+    })
+}
+
 /// Generates a fresh W3C Trace Context `traceparent` header (`00-<32hex>-<16hex>-01`).
 pub fn generate_traceparent() -> String {
     let mut trace_id = [0u8; 16];
@@ -224,11 +335,31 @@ pub struct ResolvedAuth {
     pub source: AuthSource,
     pub dashboard_url: String,
     pub gateway_url: String,
+    vault: Option<Vault>,
 }
 
 impl ResolvedAuth {
     pub fn expose_token(&self) -> &str {
         self.token.expose_secret()
+    }
+
+    /// Returns the vault handle opened while resolving a saved profile, if any, so callers such as
+    /// `logout` can reuse it without opening the vault twice.
+    pub fn vault(&self) -> Option<&Vault> {
+        self.vault.as_ref()
+    }
+}
+
+impl fmt::Debug for ResolvedAuth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResolvedAuth")
+            .field("token", &"[REDACTED]")
+            .field("kind", &self.kind)
+            .field("source", &self.source)
+            .field("dashboard_url", &self.dashboard_url)
+            .field("gateway_url", &self.gateway_url)
+            .field("has_vault", &self.vault.is_some())
+            .finish()
     }
 }
 
@@ -247,7 +378,7 @@ pub async fn resolve_auth(
     let env_token = read_cloud_token_env();
     if let Some(direct) = resolve_direct_credential(
         ctx.token.as_ref(),
-        env_token.as_deref(),
+        env_token.as_ref().map(ExposeSecret::expose_secret),
         ctx.profile.as_deref(),
         false,
     )? {
@@ -257,12 +388,14 @@ pub async fn resolve_auth(
             CredentialSource::Flag => AuthSource::Flag,
             CredentialSource::Env => AuthSource::Env,
         };
+        let kind = direct.kind;
         return Ok(ResolvedAuth {
-            token: SecretString::from(direct.expose().to_owned()),
-            kind: direct.kind,
+            token: direct.into_secret(),
+            kind,
             source,
             dashboard_url,
             gateway_url,
+            vault: None,
         });
     }
 
@@ -281,16 +414,17 @@ pub async fn resolve_auth(
                     ),
                 )
             })?;
-            let token_str = String::from_utf8(raw_bytes.to_vec()).map_err(|_| {
+            let token_str = std::str::from_utf8(&raw_bytes).map_err(|_| {
                 CloudClientError::auth(
                     "corrupt_vault_token",
                     format!("stored token for profile `{name_owned}` is not valid UTF-8"),
                 )
             })?;
+            let token = SecretString::from(token_str);
             let dashboard_url = resolve_dashboard_url(dashboard_override, Some(&rec_owned))?;
             let gateway_url = resolve_gateway_url(gateway_override, Some(&rec_owned))?;
             Ok(ResolvedAuth {
-                token: SecretString::from(token_str),
+                token,
                 kind: CredentialKind::NamedToken,
                 source: AuthSource::Profile {
                     name: name_owned,
@@ -298,6 +432,7 @@ pub async fn resolve_auth(
                 },
                 dashboard_url,
                 gateway_url,
+                vault: Some(vault),
             })
         }
         Err(ProfileError::NoActiveProfile) if allow_ci_oidc && ctx.profile.is_none() => {
@@ -307,13 +442,14 @@ pub async fn resolve_auth(
                 let exchanged =
                     exchange_ci_oidc(client, &gateway_url, &pipeline_id, &provider).await?;
                 return Ok(ResolvedAuth {
-                    token: SecretString::from(exchanged.credential_expose().to_owned()),
+                    token: exchanged.into_secret(),
                     kind: CredentialKind::PipelinePass,
                     source: AuthSource::CiOidc {
                         pipeline: pipeline_id,
                     },
                     dashboard_url,
                     gateway_url,
+                    vault: None,
                 });
             }
             Err(CloudClientError::Profile(ProfileError::NoActiveProfile))
@@ -333,7 +469,102 @@ pub const fn exit_code_for_http_status(status: reqwest::StatusCode) -> ExitCode 
     }
 }
 
-/// Helper for tests or internal callers constructing a CI OIDC env directly.
-pub fn provider_name(provider: &CiOidcProviderEnv) -> &'static str {
-    provider.provider_name()
+#[derive(Debug, Deserialize)]
+struct GatewayArrivalIssue {
+    #[serde(default)]
+    file: Option<String>,
+    #[serde(default)]
+    path: Option<String>,
+    message: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GatewayErrorEnvelope {
+    error: String,
+    message: String,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    paths: Option<Vec<String>>,
+    #[serde(default)]
+    expected: Option<String>,
+    #[serde(default)]
+    computed: Option<String>,
+    #[serde(default)]
+    most: Option<u64>,
+    #[serde(default)]
+    size_bytes: Option<u64>,
+    #[serde(default)]
+    issues: Option<Vec<GatewayArrivalIssue>>,
+    #[serde(default)]
+    retry_after_ms: Option<u64>,
+}
+
+/// Parses a structured Gateway HTTP error JSON envelope into a redacted [`CloudClientError`].
+pub fn parse_gateway_http_error(
+    status: reqwest::StatusCode,
+    body: &str,
+    secrets: &[&str],
+) -> CloudClientError {
+    let exit_code = exit_code_for_http_status(status);
+    if let Ok(env) = serde_json::from_str::<GatewayErrorEnvelope>(body) {
+        let mut msg = env.message;
+        if let Some(reason) = env.reason {
+            msg.push_str(&format!(" (reason: {reason})"));
+        }
+        if let Some(paths) = env.paths
+            && !paths.is_empty()
+        {
+            msg.push_str(&format!(" [paths: {}]", paths.join(", ")));
+        }
+        if let (Some(expected), Some(computed)) = (env.expected, env.computed) {
+            msg.push_str(&format!(" [expected: {expected}, computed: {computed}]"));
+        }
+        if let (Some(size_bytes), Some(most)) = (env.size_bytes, env.most) {
+            msg.push_str(&format!(" [{size_bytes} bytes > {most} bytes]"));
+        }
+        if let Some(issues) = env.issues
+            && !issues.is_empty()
+        {
+            let formatted: Vec<String> = issues
+                .into_iter()
+                .map(|issue| {
+                    let loc = issue
+                        .file
+                        .or(issue.path)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "package".to_owned());
+                    format!("{loc}: {}", issue.message)
+                })
+                .collect();
+            msg.push_str(&format!(" [{}]", formatted.join("; ")));
+        }
+        if let Some(retry_ms) = env.retry_after_ms {
+            msg.push_str(&format!(" (retry after {retry_ms} ms)"));
+        }
+
+        let code = match env.error.as_str() {
+            "unauthorized" | "token_refused" => "unauthorized",
+            "forbidden" => "forbidden",
+            "version_not_found" => "version_not_found",
+            "parent_conflict" => "parent_conflict",
+            "archive_too_large" => "archive_too_large",
+            "ignored_files_refused" => "ignored_files_refused",
+            "digest_mismatch" => "digest_mismatch",
+            "arrival_refused" => "arrival_refused",
+            "rate_limited" => "rate_limited",
+            _ => "gateway_error",
+        };
+        return CloudClientError::new(code, redact_secrets(&msg, secrets), exit_code);
+    }
+
+    CloudClientError::new(
+        "gateway_error",
+        format!(
+            "gateway request failed (HTTP {}): {}",
+            status.as_u16(),
+            redact_secrets(body.trim(), secrets)
+        ),
+        exit_code,
+    )
 }
