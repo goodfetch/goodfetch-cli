@@ -20,14 +20,17 @@ pub use error::{
 };
 pub use executor::{
     ExecutionCounters, StepListRunReport, StepRunInput, StepRunner, build_effect_key,
-    check_egress_url, close_page, package_dir_is_readable, protocol_product_of,
+    check_egress_url, protocol_product_of,
 };
 pub use quality::{
     CompiledQualityPlan, DatasetQualityReport, FieldQualityCounts, QualityReport, QualitySession,
     RuleQualityResult, RunnerDatasetDecl, RunnerFieldRule, RunnerRuleFormat, RunnerVerdict,
 };
 pub use transport::{
-    BoxFuture, MockProtocolTransport, ProtocolClient, ProtocolEvent, ProtocolTransport,
-    RecordedCall, StdioTransport, WebSocketTransport, assert_v1_method_allowed, build_hello_params,
-    normalize_ws_url,
+    ATTACHED_ENGINE_SUBCOMMAND, BoxFuture, ENGINE_TOKEN_ENV, ENGINE_URL_ENV, JsonRpcChannel,
+    ProtocolClient, ProtocolEvent, ProtocolTransport, StdioTransport, SubscriptionHandle,
+    WebSocketTransport, assert_v1_method_allowed, build_hello_params, normalize_ws_url,
 };
+
+#[cfg(feature = "test-support")]
+pub use transport::{MockProtocolTransport, RecordedCall};

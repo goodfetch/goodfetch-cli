@@ -57,14 +57,14 @@ impl TransportError {
     pub fn is_target_miss(&self) -> bool {
         matches!(
             self,
-            Self::Protocol { code, .. }
-                if matches!(
-                    code.as_str(),
-                    "target_not_found"
-                        | "element_not_found"
-                        | "deadline_exceeded"
-                        | "no_element"
-                )
+            Self::Protocol { code, .. } if code == "deadline_exceeded"
+        )
+    }
+
+    pub fn is_target_not_unique(&self) -> bool {
+        matches!(
+            self,
+            Self::Protocol { code, .. } if code == "target_not_unique"
         )
     }
 }

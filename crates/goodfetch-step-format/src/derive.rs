@@ -1,25 +1,27 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::net::IpAddr;
+use std::sync::OnceLock;
 
 use indexmap::IndexMap;
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use toml_edit::DocumentMut;
+use toml_edit::{DocumentMut, Item, Value as TomlValue};
 use url::Url;
 
-use crate::ast::{
-    PageActionKind, Seed, StepListDocument, StepListInput, StepListInputSpec, StepListProduct,
-};
+use crate::ast::{Seed, StepListDocument, StepListInput, StepListInputSpec, StepListProduct};
 use crate::identity::{SequentialStepListIds, StepListIdFactory, StepListIdentityIndex};
 use crate::limits::{
     CLOUD_MANIFEST_FILE, DEFAULT_MAX_PAGE_CAP, INPUT_SCHEMA_FILE, JSON_SCHEMA_DIALECT,
-    LONGEST_TEXT, MAX_LISTED_ITEMS, RECIPE_MANIFEST_FILE, STEP_FORMAT_VERSION, STEPS_FILE,
-    StepListCaps,
+    LONGEST_TEXT, MAX_LISTED_ITEMS, MAX_SAFE_JSON_INT, RECIPE_MANIFEST_FILE, STEP_FORMAT_VERSION,
+    STEPS_FILE, StepListCaps,
 };
+use crate::re2::check_re2_pattern;
 use crate::v1::StepListV1Classification;
 use crate::validate::{
-    StepListIssue, StepListValidationError, check_format_major, placeholder_names_in,
-    validate_step_list_str, validate_step_list_value,
+    StepListIssue, StepListValidationError, check_format_major, is_valid_host, is_valid_step_name,
+    placeholder_names_in, validate_step_list_str, validate_step_list_value,
 };
 
 /// Selects `"foxhound"` when a step list extracts, follows links, uses data-API pagination, or
@@ -110,6 +112,17 @@ pub fn derive_step_list_inputs(doc: &StepListDocument) -> Vec<StepListInput> {
                 }
             }
         }
+        if let Some(interruptions) = &step.when_shows {
+            for rule in interruptions {
+                for action in &rule.actions {
+                    if let Some(input) = action.declared_input()
+                        && seen.insert(input.name.clone())
+                    {
+                        inputs.push(input.clone());
+                    }
+                }
+            }
+        }
     }
 
     inputs
@@ -137,9 +150,12 @@ fn host_of_http_url(text: &str) -> Option<String> {
         return None;
     }
     let parsed = Url::parse(text).ok()?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
     let host = parsed.host_str()?.to_ascii_lowercase();
-    let trimmed = host.trim_end_matches('.');
-    if trimmed.is_empty() {
+    let trimmed = host.strip_suffix('.').unwrap_or(&host);
+    if trimmed.is_empty() || trimmed.ends_with('.') {
         None
     } else {
         Some(trimmed.to_owned())
@@ -1031,8 +1047,8 @@ pub struct StepListPackageValidation {
 
 /// Validates a complete 2- or 3-file step-list Recipe package (`goodfetch-cloud.toml` +
 /// `steps.json` [+ optional `input.schema.json`]), rejecting `goodfetch-recipe.toml` coexistence,
-/// validating `format = "1"` up front, enforcing caps/RE2/domains/identities, and checking
-/// `input.schema.json` for leaked secret defaults.
+/// validating `format = "1"` up front, enforcing manifest alignment, caps, RE2, domains,
+/// product/access/inputs cross-checks, dataset schemas, and `input.schema.json` rules.
 pub fn validate_step_list_package(
     files: &BTreeMap<String, String>,
     caps: &StepListCaps,
@@ -1085,8 +1101,22 @@ pub fn validate_step_list_package(
     })?;
     let table = doc.as_table();
 
-    match table.get("format").and_then(|i| i.as_str()) {
-        Some(fmt) => check_format_major(fmt)?,
+    // Check `format` up front so unknown/newer majors immediately return the upgrade hint.
+    match table.get("format") {
+        Some(item) => match item.as_str() {
+            Some(fmt) => check_format_major(fmt)?,
+            None => {
+                return Err(StepListValidationError::Invalid(vec![
+                    StepListIssue::with_file(
+                        CLOUD_MANIFEST_FILE,
+                        vec!["format".to_owned()],
+                        format!(
+                            "`{CLOUD_MANIFEST_FILE}` `format` must be the string \"{STEP_FORMAT_VERSION}\"."
+                        ),
+                    ),
+                ]));
+            }
+        },
         None => {
             return Err(StepListValidationError::Invalid(vec![
                 StepListIssue::with_file(
@@ -1128,6 +1158,9 @@ pub fn validate_step_list_package(
         }
     };
 
+    // Enforce `goodfetch-cloud.schema.json` alignment for `entry = "steps.json"`.
+    validate_cloud_manifest_structure(table, &mut issues);
+
     let validated_steps = validate_step_list_str(steps_text, caps).map_err(|err| match err {
         StepListValidationError::InvalidJson { reason } => {
             StepListValidationError::Invalid(vec![StepListIssue::with_file(
@@ -1148,55 +1181,36 @@ pub fn validate_step_list_package(
         other => other,
     })?;
 
+    let derived_product = select_step_list_product(&validated_steps.document);
+    if product != derived_product {
+        issues.push(StepListIssue::with_file(
+            CLOUD_MANIFEST_FILE,
+            vec!["product".to_owned()],
+            format!(
+                "Manifest declares `product = \"{}\"` but `{STEPS_FILE}` requires `product = \"{}\"`.",
+                product.as_str(),
+                derived_product.as_str()
+            ),
+        ));
+    }
+
+    let inputs = derive_step_list_inputs(&validated_steps.document);
+    let access = derive_step_list_access(&validated_steps.document);
+
+    // Cross-check `[access]` and `[[inputs]]` in `goodfetch-cloud.toml` when present.
+    validate_cloud_access_cross_check(table, &access, &mut issues);
+    validate_cloud_inputs_cross_check(table, &inputs, &mut issues);
+
     let has_input_schema = if let Some(input_schema_src) = files.get(INPUT_SCHEMA_FILE) {
-        let raw_schema: Value = serde_json::from_str(input_schema_src).map_err(|err| {
-            StepListValidationError::Invalid(vec![StepListIssue::with_file(
-                INPUT_SCHEMA_FILE,
-                vec![],
-                format!("{INPUT_SCHEMA_FILE} is not valid JSON: {err}"),
-            )])
-        })?;
-        let Some(schema_obj) = raw_schema.as_object() else {
-            return Err(StepListValidationError::Invalid(vec![
-                StepListIssue::with_file(
-                    INPUT_SCHEMA_FILE,
-                    vec![],
-                    format!("{INPUT_SCHEMA_FILE} root must be a JSON object."),
-                ),
-            ]));
-        };
-        if let Some(Value::Object(props)) = schema_obj.get("properties") {
-            for (prop_name, prop_val) in props {
-                let Some(prop_obj) = prop_val.as_object() else {
-                    continue;
-                };
-                let is_secret = prop_obj.get("writeOnly").and_then(Value::as_bool) == Some(true)
-                    || matches!(
-                        prop_obj.get("x-goodfetch-type").and_then(Value::as_str),
-                        Some("secret" | "secret_value")
-                    );
-                if is_secret
-                    && (prop_obj.contains_key("default") || prop_obj.contains_key("examples"))
-                {
-                    return Err(StepListValidationError::Invalid(vec![
-                        StepListIssue::with_file(
-                            INPUT_SCHEMA_FILE,
-                            vec!["properties".to_owned(), prop_name.clone()],
-                            format!(
-                                "Secret input \"{prop_name}\" in {INPUT_SCHEMA_FILE} cannot carry a default or examples."
-                            ),
-                        ),
-                    ]));
-                }
-            }
-        }
+        validate_input_schema_file(input_schema_src, &inputs, &mut issues);
         true
     } else {
         false
     };
 
-    let inputs = derive_step_list_inputs(&validated_steps.document);
-    let access = derive_step_list_access(&validated_steps.document);
+    if !issues.is_empty() {
+        return Err(StepListValidationError::Invalid(issues));
+    }
 
     Ok(StepListPackageValidation {
         product,
@@ -1208,6 +1222,1167 @@ pub fn validate_step_list_package(
         access,
         has_input_schema,
     })
+}
+
+fn manifest_name_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(
+        || match Regex::new(r"^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$") {
+            Ok(r) => r,
+            Err(_) => unreachable!("static manifest name regex"),
+        },
+    )
+}
+
+fn manifest_package_path_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        match Regex::new(
+            r"^(?:[^/\\:.][^/\\:]*|\.[^/\\:.][^/\\:]*|\.\.[^/\\:]+)(?:/(?:[^/\\:.][^/\\:]*|\.[^/\\:.][^/\\:]*|\.\.[^/\\:]+))*$",
+        ) {
+            Ok(r) => r,
+            Err(_) => unreachable!("static package path regex"),
+        }
+    })
+}
+
+fn validate_cloud_manifest_structure(table: &toml_edit::Table, issues: &mut Vec<StepListIssue>) {
+    for (key, _) in table.iter() {
+        match key {
+            "command" | "main" | "runtime" => {
+                issues.push(StepListIssue::with_file(
+                    CLOUD_MANIFEST_FILE,
+                    vec![key.to_owned()],
+                    format!(
+                        "`{key}` cannot be used in `{CLOUD_MANIFEST_FILE}` when `entry = \"{STEPS_FILE}\"`."
+                    ),
+                ));
+            }
+            "name" | "format" | "product" | "entry" | "settings" | "inputs"
+            | "apify_input_schema" | "run" | "access" | "datasets" | "primary_dataset"
+            | "field_rules" => {}
+            other => {
+                issues.push(StepListIssue::with_file(
+                    CLOUD_MANIFEST_FILE,
+                    vec![other.to_owned()],
+                    format!("Unknown top-level key `{other}` in `{CLOUD_MANIFEST_FILE}`."),
+                ));
+            }
+        }
+    }
+
+    if let Some(name_item) = table.get("name") {
+        match name_item.as_str() {
+            Some(name)
+                if !name.is_empty()
+                    && name.len() <= 100
+                    && manifest_name_regex().is_match(name) => {}
+            _ => issues.push(StepListIssue::with_file(
+                CLOUD_MANIFEST_FILE,
+                vec!["name".to_owned()],
+                "`name` must be a lowercase slug of 1..=100 chars.",
+            )),
+        }
+    }
+
+    if table.contains_key("inputs") && table.contains_key("apify_input_schema") {
+        issues.push(StepListIssue::with_file(
+            CLOUD_MANIFEST_FILE,
+            vec!["apify_input_schema".to_owned()],
+            "`apify_input_schema` cannot be combined with `[[inputs]]`.",
+        ));
+    }
+
+    if let Some(apify_item) = table.get("apify_input_schema") {
+        match apify_item.as_str() {
+            Some(p)
+                if !p.is_empty() && p.len() <= 500 && manifest_package_path_regex().is_match(p) => {
+            }
+            _ => issues.push(StepListIssue::with_file(
+                CLOUD_MANIFEST_FILE,
+                vec!["apify_input_schema".to_owned()],
+                "`apify_input_schema` must be a valid relative package path.",
+            )),
+        }
+    }
+
+    if let Some(run_item) = table.get("run") {
+        if let Some(run_tbl) = run_item.as_table_like() {
+            for (k, v) in run_tbl.iter() {
+                match k {
+                    "memory_mib" => match v.as_integer() {
+                        Some(n) if (1..=65536).contains(&n) => {}
+                        _ => issues.push(StepListIssue::with_file(
+                            CLOUD_MANIFEST_FILE,
+                            vec!["run".to_owned(), k.to_owned()],
+                            "`run.memory_mib` must be an integer in 1..=65536.",
+                        )),
+                    },
+                    "max_duration_seconds" => match v.as_integer() {
+                        Some(n) if (1..=604_800).contains(&n) => {}
+                        _ => issues.push(StepListIssue::with_file(
+                            CLOUD_MANIFEST_FILE,
+                            vec!["run".to_owned(), k.to_owned()],
+                            "`run.max_duration_seconds` must be an integer in 1..=604800.",
+                        )),
+                    },
+                    "restart" => {
+                        if v.as_bool().is_none() {
+                            issues.push(StepListIssue::with_file(
+                                CLOUD_MANIFEST_FILE,
+                                vec!["run".to_owned(), k.to_owned()],
+                                "`run.restart` must be a boolean.",
+                            ));
+                        }
+                    }
+                    "stop_signal" => match v.as_str() {
+                        Some(
+                            "SIGTERM" | "SIGINT" | "SIGQUIT" | "SIGHUP" | "SIGUSR1" | "SIGUSR2",
+                        ) => {}
+                        _ => issues.push(StepListIssue::with_file(
+                            CLOUD_MANIFEST_FILE,
+                            vec!["run".to_owned(), k.to_owned()],
+                            "`run.stop_signal` must be a valid POSIX signal name.",
+                        )),
+                    },
+                    "output_layout" => match v.as_str() {
+                        Some("files" | "crawlee") => {}
+                        _ => issues.push(StepListIssue::with_file(
+                            CLOUD_MANIFEST_FILE,
+                            vec!["run".to_owned(), k.to_owned()],
+                            "`run.output_layout` must be `files` or `crawlee`.",
+                        )),
+                    },
+                    other => issues.push(StepListIssue::with_file(
+                        CLOUD_MANIFEST_FILE,
+                        vec!["run".to_owned(), other.to_owned()],
+                        format!("Unknown key `{other}` in `[run]`."),
+                    )),
+                }
+            }
+        } else {
+            issues.push(StepListIssue::with_file(
+                CLOUD_MANIFEST_FILE,
+                vec!["run".to_owned()],
+                "`[run]` must be a table.",
+            ));
+        }
+    }
+
+    // Validate `[settings]` (including RE2 on `crawl.scope.include` and `crawl.scope.exclude`).
+    if let Some(settings_item) = table.get("settings") {
+        if let Some(settings_tbl) = settings_item.as_table_like() {
+            validate_settings_scope_re2(settings_tbl, issues);
+        } else {
+            issues.push(StepListIssue::with_file(
+                CLOUD_MANIFEST_FILE,
+                vec!["settings".to_owned()],
+                "`[settings]` must be a table.",
+            ));
+        }
+    }
+
+    // Validate `[[datasets]]` and `primary_dataset`.
+    let mut declared_datasets: BTreeSet<String> = BTreeSet::new();
+    let mut dataset_count = 0usize;
+    if let Some(datasets_item) = table.get("datasets") {
+        if let Some(aot) = datasets_item.as_array_of_tables() {
+            dataset_count = aot.len();
+            if aot.len() > 20 {
+                issues.push(StepListIssue::with_file(
+                    CLOUD_MANIFEST_FILE,
+                    vec!["datasets".to_owned()],
+                    "`datasets` cannot contain more than 20 entries.",
+                ));
+            }
+            for (idx, ds_tbl) in aot.iter().enumerate() {
+                let idx_s = idx.to_string();
+                for (k, _) in ds_tbl.iter() {
+                    if !matches!(k, "name" | "schema" | "key") {
+                        issues.push(StepListIssue::with_file(
+                            CLOUD_MANIFEST_FILE,
+                            vec!["datasets".to_owned(), idx_s.clone(), k.to_owned()],
+                            format!("Unknown dataset key `{k}`."),
+                        ));
+                    }
+                }
+                match ds_tbl.get("name").and_then(Item::as_str) {
+                    Some(name) if is_valid_step_name(name) && name.len() <= 100 => {
+                        if !declared_datasets.insert(name.to_owned()) {
+                            issues.push(StepListIssue::with_file(
+                                CLOUD_MANIFEST_FILE,
+                                vec!["datasets".to_owned(), idx_s.clone(), "name".to_owned()],
+                                format!("Duplicate dataset name `{name}`."),
+                            ));
+                        }
+                    }
+                    _ => issues.push(StepListIssue::with_file(
+                        CLOUD_MANIFEST_FILE,
+                        vec!["datasets".to_owned(), idx_s.clone(), "name".to_owned()],
+                        "Dataset `name` must match `^[a-z][a-z0-9_-]*$` (<= 100 chars).",
+                    )),
+                }
+
+                if let Some(key_item) = ds_tbl.get("key") {
+                    match key_item.as_array() {
+                        Some(arr) if !arr.is_empty() && arr.len() <= 20 => {
+                            let mut seen_keys = BTreeSet::new();
+                            for (kidx, elem) in arr.iter().enumerate() {
+                                match elem.as_str() {
+                                    Some(k) if !k.is_empty() && k.len() <= 200 => {
+                                        if !seen_keys.insert(k.to_owned()) {
+                                            issues.push(StepListIssue::with_file(
+                                                CLOUD_MANIFEST_FILE,
+                                                vec![
+                                                    "datasets".to_owned(),
+                                                    idx_s.clone(),
+                                                    "key".to_owned(),
+                                                    kidx.to_string(),
+                                                ],
+                                                format!("Duplicate key field `{k}`."),
+                                            ));
+                                        }
+                                    }
+                                    _ => issues.push(StepListIssue::with_file(
+                                        CLOUD_MANIFEST_FILE,
+                                        vec![
+                                            "datasets".to_owned(),
+                                            idx_s.clone(),
+                                            "key".to_owned(),
+                                            kidx.to_string(),
+                                        ],
+                                        "Dataset `key` entries must be non-empty strings (<= 200 chars).",
+                                    )),
+                                }
+                            }
+                        }
+                        _ => issues.push(StepListIssue::with_file(
+                            CLOUD_MANIFEST_FILE,
+                            vec!["datasets".to_owned(), idx_s.clone(), "key".to_owned()],
+                            "Dataset `key` must be a non-empty array of 1..=20 unique strings.",
+                        )),
+                    }
+                }
+
+                if let Some(schema_item) = ds_tbl.get("schema") {
+                    match toml_item_to_json_value(schema_item) {
+                        Ok(val) if val.is_object() => {
+                            let base_path =
+                                vec!["datasets".to_owned(), idx_s.clone(), "schema".to_owned()];
+                            validate_draft_2020_12_schema_tree(
+                                CLOUD_MANIFEST_FILE,
+                                &val,
+                                &base_path,
+                                true,
+                                issues,
+                            );
+                        }
+                        Ok(_) => issues.push(StepListIssue::with_file(
+                            CLOUD_MANIFEST_FILE,
+                            vec!["datasets".to_owned(), idx_s.clone(), "schema".to_owned()],
+                            "Dataset `schema` must be a JSON Schema object.",
+                        )),
+                        Err(reason) => issues.push(StepListIssue::with_file(
+                            CLOUD_MANIFEST_FILE,
+                            vec!["datasets".to_owned(), idx_s.clone(), "schema".to_owned()],
+                            format!("Invalid dataset `schema`: {reason}"),
+                        )),
+                    }
+                }
+            }
+        } else {
+            issues.push(StepListIssue::with_file(
+                CLOUD_MANIFEST_FILE,
+                vec!["datasets".to_owned()],
+                "`[[datasets]]` must be an array of tables.",
+            ));
+        }
+    }
+
+    if dataset_count >= 2 && !table.contains_key("primary_dataset") {
+        issues.push(StepListIssue::with_file(
+            CLOUD_MANIFEST_FILE,
+            vec!["primary_dataset".to_owned()],
+            "`primary_dataset` is required when more than one dataset is declared.",
+        ));
+    }
+
+    if let Some(primary_item) = table.get("primary_dataset") {
+        match primary_item.as_str() {
+            Some(primary) if is_valid_step_name(primary) && primary.len() <= 100 => {
+                if declared_datasets.is_empty() || !declared_datasets.contains(primary) {
+                    issues.push(StepListIssue::with_file(
+                        CLOUD_MANIFEST_FILE,
+                        vec!["primary_dataset".to_owned()],
+                        format!("`primary_dataset` `{primary}` must match a declared `[[datasets]]` entry."),
+                    ));
+                }
+            }
+            _ => issues.push(StepListIssue::with_file(
+                CLOUD_MANIFEST_FILE,
+                vec!["primary_dataset".to_owned()],
+                "`primary_dataset` must match `^[a-z][a-z0-9_-]*$` (<= 100 chars).",
+            )),
+        }
+    }
+
+    // Validate `[[field_rules]]`.
+    if let Some(rules_item) = table.get("field_rules") {
+        if let Some(aot) = rules_item.as_array_of_tables() {
+            if aot.len() > 100 {
+                issues.push(StepListIssue::with_file(
+                    CLOUD_MANIFEST_FILE,
+                    vec!["field_rules".to_owned()],
+                    "`field_rules` cannot contain more than 100 rules.",
+                ));
+            }
+            for (idx, rule_tbl) in aot.iter().enumerate() {
+                validate_field_rule_table(rule_tbl, idx, &declared_datasets, issues);
+            }
+        } else {
+            issues.push(StepListIssue::with_file(
+                CLOUD_MANIFEST_FILE,
+                vec!["field_rules".to_owned()],
+                "`[[field_rules]]` must be an array of tables.",
+            ));
+        }
+    }
+}
+
+fn validate_settings_scope_re2(
+    settings_tbl: &dyn toml_edit::TableLike,
+    issues: &mut Vec<StepListIssue>,
+) {
+    for key in ["crawl.scope.include", "crawl.scope.exclude"] {
+        if let Some(item) = settings_tbl.get(key) {
+            validate_re2_string_array_item(item, &["settings".to_owned(), key.to_owned()], issues);
+        }
+    }
+    if let Some(crawl_tbl) = settings_tbl.get("crawl").and_then(Item::as_table_like)
+        && let Some(scope_tbl) = crawl_tbl.get("scope").and_then(Item::as_table_like)
+    {
+        for key in ["include", "exclude"] {
+            if let Some(item) = scope_tbl.get(key) {
+                validate_re2_string_array_item(
+                    item,
+                    &[
+                        "settings".to_owned(),
+                        "crawl".to_owned(),
+                        "scope".to_owned(),
+                        key.to_owned(),
+                    ],
+                    issues,
+                );
+            }
+        }
+    }
+}
+
+fn validate_re2_string_array_item(item: &Item, path: &[String], issues: &mut Vec<StepListIssue>) {
+    let Some(arr) = item.as_array() else {
+        issues.push(StepListIssue::with_file(
+            CLOUD_MANIFEST_FILE,
+            path.to_vec(),
+            "Scope patterns must be an array of linear-time RE2 regex strings.",
+        ));
+        return;
+    };
+    for (idx, elem) in arr.iter().enumerate() {
+        let mut p = path.to_vec();
+        p.push(idx.to_string());
+        match elem.as_str() {
+            Some(pattern) => {
+                if let Err(reason) = check_re2_pattern(pattern) {
+                    issues.push(StepListIssue::with_file(
+                        CLOUD_MANIFEST_FILE,
+                        p,
+                        format!("Scope pattern must be linear-time RE2: {reason}"),
+                    ));
+                }
+            }
+            None => issues.push(StepListIssue::with_file(
+                CLOUD_MANIFEST_FILE,
+                p,
+                "Scope pattern entry must be a string.",
+            )),
+        }
+    }
+}
+
+fn validate_field_rule_table(
+    tbl: &toml_edit::Table,
+    idx: usize,
+    declared_datasets: &BTreeSet<String>,
+    issues: &mut Vec<StepListIssue>,
+) {
+    let idx_s = idx.to_string();
+    let rule_path = |field: &str| vec!["field_rules".to_owned(), idx_s.clone(), field.to_owned()];
+
+    if let Some(ds_item) = tbl.get("dataset") {
+        match ds_item.as_str() {
+            Some(ds) if is_valid_step_name(ds) && ds.len() <= 100 => {
+                if declared_datasets.is_empty() || !declared_datasets.contains(ds) {
+                    issues.push(StepListIssue::with_file(
+                        CLOUD_MANIFEST_FILE,
+                        rule_path("dataset"),
+                        format!(
+                            "Field rule references undeclared dataset `{ds}` (declare it in `[[datasets]]`)."
+                        ),
+                    ));
+                }
+            }
+            _ => issues.push(StepListIssue::with_file(
+                CLOUD_MANIFEST_FILE,
+                rule_path("dataset"),
+                "Field rule `dataset` must match `^[a-z][a-z0-9_-]*$` (<= 100 chars).",
+            )),
+        }
+    }
+
+    let Some(rule_kind) = tbl.get("rule").and_then(Item::as_str) else {
+        issues.push(StepListIssue::with_file(
+            CLOUD_MANIFEST_FILE,
+            rule_path("rule"),
+            "Field rule requires a string `rule` (`required`, `filled`, `format`, `range`, or `row_count`).",
+        ));
+        return;
+    };
+
+    let check_field_name = |tbl: &toml_edit::Table, issues: &mut Vec<StepListIssue>| match tbl
+        .get("field")
+        .and_then(Item::as_str)
+    {
+        Some(f) if !f.is_empty() && f.len() <= 200 => {}
+        _ => issues.push(StepListIssue::with_file(
+            CLOUD_MANIFEST_FILE,
+            rule_path("field"),
+            format!("Field rule `{rule_kind}` requires a non-empty `field` string (<= 200 chars)."),
+        )),
+    };
+
+    let check_allowed_keys = |allowed: &[&str], issues: &mut Vec<StepListIssue>| {
+        for (k, _) in tbl.iter() {
+            if !allowed.contains(&k) {
+                issues.push(StepListIssue::with_file(
+                    CLOUD_MANIFEST_FILE,
+                    rule_path(k),
+                    format!("Unknown key `{k}` for `{rule_kind}` field rule."),
+                ));
+            }
+        }
+    };
+
+    match rule_kind {
+        "required" => {
+            check_allowed_keys(&["rule", "dataset", "field"], issues);
+            check_field_name(tbl, issues);
+        }
+        "filled" => {
+            check_allowed_keys(&["rule", "dataset", "field", "at_least"], issues);
+            check_field_name(tbl, issues);
+            match tbl.get("at_least").and_then(Item::as_integer) {
+                Some(n) if (1..=100).contains(&n) => {}
+                _ => issues.push(StepListIssue::with_file(
+                    CLOUD_MANIFEST_FILE,
+                    rule_path("at_least"),
+                    "`filled` rule requires integer `at_least` in 1..=100.",
+                )),
+            }
+        }
+        "format" => {
+            check_allowed_keys(&["rule", "dataset", "field", "format"], issues);
+            check_field_name(tbl, issues);
+            match tbl.get("format").and_then(Item::as_str) {
+                Some("number" | "integer" | "date" | "url" | "email") => {}
+                _ => issues.push(StepListIssue::with_file(
+                    CLOUD_MANIFEST_FILE,
+                    rule_path("format"),
+                    "`format` rule requires `format` in (`number`, `integer`, `date`, `url`, `email`).",
+                )),
+            }
+        }
+        "range" => {
+            check_allowed_keys(&["rule", "dataset", "field", "min", "max"], issues);
+            check_field_name(tbl, issues);
+            let min = match tbl.get("min") {
+                None => None,
+                Some(item) => match item
+                    .as_float()
+                    .or_else(|| item.as_integer().map(|v| v as f64))
+                    .filter(|n| n.is_finite())
+                {
+                    Some(n) => Some(n),
+                    None => {
+                        issues.push(StepListIssue::with_file(
+                            CLOUD_MANIFEST_FILE,
+                            rule_path("min"),
+                            "`range` rule `min` must be a finite number.",
+                        ));
+                        None
+                    }
+                },
+            };
+            let max = match tbl.get("max") {
+                None => None,
+                Some(item) => match item
+                    .as_float()
+                    .or_else(|| item.as_integer().map(|v| v as f64))
+                    .filter(|n| n.is_finite())
+                {
+                    Some(n) => Some(n),
+                    None => {
+                        issues.push(StepListIssue::with_file(
+                            CLOUD_MANIFEST_FILE,
+                            rule_path("max"),
+                            "`range` rule `max` must be a finite number.",
+                        ));
+                        None
+                    }
+                },
+            };
+            if tbl.get("min").is_none() && tbl.get("max").is_none() {
+                issues.push(StepListIssue::with_file(
+                    CLOUD_MANIFEST_FILE,
+                    vec!["field_rules".to_owned(), idx_s.clone()],
+                    "`range` rule requires at least one of `min` or `max`.",
+                ));
+            }
+            if let (Some(lo), Some(hi)) = (min, max)
+                && lo > hi
+            {
+                issues.push(StepListIssue::with_file(
+                    CLOUD_MANIFEST_FILE,
+                    vec!["field_rules".to_owned(), idx_s.clone()],
+                    "`range` rule `min` cannot exceed `max`.",
+                ));
+            }
+        }
+        "row_count" => {
+            check_allowed_keys(&["rule", "dataset", "min", "max"], issues);
+            let min = match tbl.get("min") {
+                None => None,
+                Some(item) => match item.as_integer() {
+                    Some(n) if (0..=MAX_SAFE_JSON_INT).contains(&n) => Some(n),
+                    _ => {
+                        issues.push(StepListIssue::with_file(
+                            CLOUD_MANIFEST_FILE,
+                            rule_path("min"),
+                            "`row_count` rule `min` must be a non-negative integer.",
+                        ));
+                        None
+                    }
+                },
+            };
+            let max = match tbl.get("max") {
+                None => None,
+                Some(item) => match item.as_integer() {
+                    Some(n) if (0..=MAX_SAFE_JSON_INT).contains(&n) => Some(n),
+                    _ => {
+                        issues.push(StepListIssue::with_file(
+                            CLOUD_MANIFEST_FILE,
+                            rule_path("max"),
+                            "`row_count` rule `max` must be a non-negative integer.",
+                        ));
+                        None
+                    }
+                },
+            };
+            if tbl.get("min").is_none() && tbl.get("max").is_none() {
+                issues.push(StepListIssue::with_file(
+                    CLOUD_MANIFEST_FILE,
+                    vec!["field_rules".to_owned(), idx_s.clone()],
+                    "`row_count` rule requires at least one of `min` or `max`.",
+                ));
+            }
+            if let (Some(lo), Some(hi)) = (min, max)
+                && lo > hi
+            {
+                issues.push(StepListIssue::with_file(
+                    CLOUD_MANIFEST_FILE,
+                    vec!["field_rules".to_owned(), idx_s.clone()],
+                    "`row_count` rule `min` cannot exceed `max`.",
+                ));
+            }
+        }
+        other => {
+            issues.push(StepListIssue::with_file(
+                CLOUD_MANIFEST_FILE,
+                rule_path("rule"),
+                format!("Unknown field rule `{other}`."),
+            ));
+        }
+    }
+}
+
+fn validate_cloud_access_cross_check(
+    table: &toml_edit::Table,
+    derived: &DerivedAccess,
+    issues: &mut Vec<StepListIssue>,
+) {
+    let Some(access_item) = table.get("access") else {
+        return;
+    };
+    let Some(access_tbl) = access_item.as_table_like() else {
+        issues.push(StepListIssue::with_file(
+            CLOUD_MANIFEST_FILE,
+            vec!["access".to_owned()],
+            "`[access]` must be a table.",
+        ));
+        return;
+    };
+
+    for (k, _) in access_tbl.iter() {
+        if !matches!(
+            k,
+            "sites"
+                | "secrets"
+                | "handed"
+                | "typed_secrets"
+                | "saved_identities"
+                | "login_pages"
+                | "plugins"
+                | "storages"
+        ) {
+            issues.push(StepListIssue::with_file(
+                CLOUD_MANIFEST_FILE,
+                vec!["access".to_owned(), k.to_owned()],
+                format!("Unknown key `{k}` in `[access]`."),
+            ));
+        }
+    }
+
+    let read_string_list = |key: &str, issues: &mut Vec<StepListIssue>| -> Option<Vec<String>> {
+        let Some(item) = access_tbl.get(key) else {
+            return Some(Vec::new());
+        };
+        let Some(arr) = item.as_array() else {
+            issues.push(StepListIssue::with_file(
+                CLOUD_MANIFEST_FILE,
+                vec!["access".to_owned(), key.to_owned()],
+                format!("`access.{key}` must be an array of strings."),
+            ));
+            return None;
+        };
+        if arr.len() > 100 {
+            issues.push(StepListIssue::with_file(
+                CLOUD_MANIFEST_FILE,
+                vec!["access".to_owned(), key.to_owned()],
+                format!("`access.{key}` cannot contain more than 100 entries."),
+            ));
+        }
+        let mut out = Vec::with_capacity(arr.len());
+        for (idx, elem) in arr.iter().enumerate() {
+            match elem.as_str() {
+                Some(s) if !s.is_empty() && s.len() <= 253 => out.push(s.to_owned()),
+                _ => issues.push(StepListIssue::with_file(
+                    CLOUD_MANIFEST_FILE,
+                    vec!["access".to_owned(), key.to_owned(), idx.to_string()],
+                    format!("`access.{key}` entries must be non-empty strings (<= 253 chars)."),
+                )),
+            }
+        }
+        Some(out)
+    };
+
+    if let Some(declared_sites) = read_string_list("sites", issues) {
+        let mut normalized_declared = BTreeSet::new();
+        for (idx, site) in declared_sites.iter().enumerate() {
+            let lower = site.to_ascii_lowercase();
+            if !is_valid_host(&lower) || lower.parse::<IpAddr>().is_ok() {
+                issues.push(StepListIssue::with_file(
+                    CLOUD_MANIFEST_FILE,
+                    vec!["access".to_owned(), "sites".to_owned(), idx.to_string()],
+                    format!("`access.sites` entry `{site}` must be a valid hostname (no wildcards or IP literals)."),
+                ));
+            } else {
+                normalized_declared.insert(lower);
+            }
+        }
+        let derived_sites: BTreeSet<String> = derived
+            .sites
+            .iter()
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
+        if normalized_declared != derived_sites {
+            issues.push(StepListIssue::with_file(
+                CLOUD_MANIFEST_FILE,
+                vec!["access".to_owned(), "sites".to_owned()],
+                format!(
+                    "`access.sites` {:?} does not match sites derived from `{STEPS_FILE}` ({:?}).",
+                    normalized_declared.into_iter().collect::<Vec<_>>(),
+                    derived_sites.into_iter().collect::<Vec<_>>()
+                ),
+            ));
+        }
+    }
+
+    for (key, expected) in [
+        ("secrets", &derived.secrets),
+        ("typed_secrets", &derived.typed_secrets),
+        ("saved_identities", &derived.saved_identities),
+        ("login_pages", &derived.login_pages),
+    ] {
+        if let Some(declared_vals) = read_string_list(key, issues) {
+            let declared_set: BTreeSet<String> = declared_vals.into_iter().collect();
+            let expected_set: BTreeSet<String> = expected.iter().cloned().collect();
+            if declared_set != expected_set {
+                issues.push(StepListIssue::with_file(
+                    CLOUD_MANIFEST_FILE,
+                    vec!["access".to_owned(), key.to_owned()],
+                    format!(
+                        "`access.{key}` {:?} does not match values derived from `{STEPS_FILE}` ({:?}).",
+                        declared_set.into_iter().collect::<Vec<_>>(),
+                        expected_set.into_iter().collect::<Vec<_>>()
+                    ),
+                ));
+            }
+        }
+    }
+
+    let _ = read_string_list("plugins", issues);
+}
+
+fn validate_cloud_inputs_cross_check(
+    table: &toml_edit::Table,
+    derived: &[StepListInput],
+    issues: &mut Vec<StepListIssue>,
+) {
+    let Some(inputs_item) = table.get("inputs") else {
+        return;
+    };
+    let Some(aot) = inputs_item.as_array_of_tables() else {
+        issues.push(StepListIssue::with_file(
+            CLOUD_MANIFEST_FILE,
+            vec!["inputs".to_owned()],
+            "`[[inputs]]` must be an array of tables.",
+        ));
+        return;
+    };
+    if aot.len() > 100 {
+        issues.push(StepListIssue::with_file(
+            CLOUD_MANIFEST_FILE,
+            vec!["inputs".to_owned()],
+            "`[[inputs]]` cannot contain more than 100 entries.",
+        ));
+    }
+
+    let mut declared_by_name: BTreeMap<String, StepListInput> = BTreeMap::new();
+    for (idx, tbl) in aot.iter().enumerate() {
+        let mut obj = Map::new();
+        let mut convert_ok = true;
+        for (k, v) in tbl.iter() {
+            match toml_item_to_json_value(v) {
+                Ok(jv) => {
+                    obj.insert(k.to_owned(), jv);
+                }
+                Err(reason) => {
+                    issues.push(StepListIssue::with_file(
+                        CLOUD_MANIFEST_FILE,
+                        vec!["inputs".to_owned(), idx.to_string(), k.to_owned()],
+                        format!("Invalid input value: {reason}"),
+                    ));
+                    convert_ok = false;
+                }
+            }
+        }
+        if !convert_ok {
+            continue;
+        }
+        match serde_json::from_value::<StepListInput>(Value::Object(obj)) {
+            Ok(parsed_input) => {
+                if declared_by_name
+                    .insert(parsed_input.name.clone(), parsed_input)
+                    .is_some()
+                {
+                    issues.push(StepListIssue::with_file(
+                        CLOUD_MANIFEST_FILE,
+                        vec!["inputs".to_owned(), idx.to_string(), "name".to_owned()],
+                        "Duplicate input name in `[[inputs]]`.",
+                    ));
+                }
+            }
+            Err(err) => {
+                issues.push(StepListIssue::with_file(
+                    CLOUD_MANIFEST_FILE,
+                    vec!["inputs".to_owned(), idx.to_string()],
+                    format!("Invalid `[[inputs]]` declaration: {err}"),
+                ));
+            }
+        }
+    }
+
+    let derived_by_name: BTreeMap<String, &StepListInput> =
+        derived.iter().map(|i| (i.name.clone(), i)).collect();
+
+    let declared_names: BTreeSet<&String> = declared_by_name.keys().collect();
+    let derived_names: BTreeSet<&String> = derived_by_name.keys().collect();
+    if declared_names != derived_names {
+        issues.push(StepListIssue::with_file(
+            CLOUD_MANIFEST_FILE,
+            vec!["inputs".to_owned()],
+            format!(
+                "`[[inputs]]` names {:?} do not match inputs derived from `{STEPS_FILE}` ({:?}).",
+                declared_names, derived_names
+            ),
+        ));
+        return;
+    }
+
+    for (name, decl) in &declared_by_name {
+        if let Some(exp) = derived_by_name.get(name) {
+            if decl.type_name() != exp.type_name() {
+                issues.push(StepListIssue::with_file(
+                    CLOUD_MANIFEST_FILE,
+                    vec!["inputs".to_owned(), name.clone()],
+                    format!(
+                        "Input `{name}` declares type `{}` in `{CLOUD_MANIFEST_FILE}` but `{}` in `{STEPS_FILE}`.",
+                        decl.type_name(),
+                        exp.type_name()
+                    ),
+                ));
+            }
+            if decl.required() != exp.required() {
+                issues.push(StepListIssue::with_file(
+                    CLOUD_MANIFEST_FILE,
+                    vec!["inputs".to_owned(), name.clone()],
+                    format!(
+                        "Input `{name}` `required` flag in `{CLOUD_MANIFEST_FILE}` disagrees with `{STEPS_FILE}`."
+                    ),
+                ));
+            }
+            let decl_doms: BTreeSet<String> = decl
+                .domains()
+                .unwrap_or(&[])
+                .iter()
+                .map(|d| d.to_ascii_lowercase())
+                .collect();
+            let exp_doms: BTreeSet<String> = exp
+                .domains()
+                .unwrap_or(&[])
+                .iter()
+                .map(|d| d.to_ascii_lowercase())
+                .collect();
+            if decl_doms != exp_doms {
+                issues.push(StepListIssue::with_file(
+                    CLOUD_MANIFEST_FILE,
+                    vec!["inputs".to_owned(), name.clone()],
+                    format!(
+                        "Input `{name}` `domains` in `{CLOUD_MANIFEST_FILE}` disagrees with `{STEPS_FILE}`."
+                    ),
+                ));
+            }
+        }
+    }
+}
+
+fn validate_input_schema_file(
+    raw_src: &str,
+    derived_inputs: &[StepListInput],
+    issues: &mut Vec<StepListIssue>,
+) {
+    let raw_schema: Value = match serde_json::from_str(raw_src) {
+        Ok(v) => v,
+        Err(err) => {
+            issues.push(StepListIssue::with_file(
+                INPUT_SCHEMA_FILE,
+                vec![],
+                format!("{INPUT_SCHEMA_FILE} is not valid JSON: {err}"),
+            ));
+            return;
+        }
+    };
+    let Some(schema_obj) = raw_schema.as_object() else {
+        issues.push(StepListIssue::with_file(
+            INPUT_SCHEMA_FILE,
+            vec![],
+            format!("{INPUT_SCHEMA_FILE} root must be a JSON object."),
+        ));
+        return;
+    };
+
+    // Enforce Draft 2020-12 dialect, object root, self-containment, and RE2 patterns.
+    validate_draft_2020_12_schema_tree(INPUT_SCHEMA_FILE, &raw_schema, &[], true, issues);
+    if schema_obj.get("type").and_then(Value::as_str) != Some("object") {
+        issues.push(StepListIssue::with_file(
+            INPUT_SCHEMA_FILE,
+            vec!["type".to_owned()],
+            format!("{INPUT_SCHEMA_FILE} root must declare `\"type\": \"object\"`."),
+        ));
+    }
+
+    let secret_input_names: BTreeSet<&str> = derived_inputs
+        .iter()
+        .filter(|i| {
+            matches!(
+                i.spec,
+                StepListInputSpec::Secret { .. } | StepListInputSpec::SecretValue { .. }
+            )
+        })
+        .map(|i| i.name.as_str())
+        .collect();
+
+    if let Some(props_val) = schema_obj.get("properties") {
+        let Some(props) = props_val.as_object() else {
+            issues.push(StepListIssue::with_file(
+                INPUT_SCHEMA_FILE,
+                vec!["properties".to_owned()],
+                format!("{INPUT_SCHEMA_FILE} `properties` must be a JSON object."),
+            ));
+            return;
+        };
+        for (prop_name, prop_val) in props {
+            let Some(prop_obj) = prop_val.as_object() else {
+                issues.push(StepListIssue::with_file(
+                    INPUT_SCHEMA_FILE,
+                    vec!["properties".to_owned(), prop_name.clone()],
+                    format!("Property `{prop_name}` in {INPUT_SCHEMA_FILE} must be a JSON object."),
+                ));
+                continue;
+            };
+            let is_secret = prop_obj.get("writeOnly").and_then(Value::as_bool) == Some(true)
+                || matches!(
+                    prop_obj.get("x-goodfetch-type").and_then(Value::as_str),
+                    Some("secret" | "secret_value")
+                )
+                || secret_input_names.contains(prop_name.as_str());
+            if is_secret && (prop_obj.contains_key("default") || prop_obj.contains_key("examples"))
+            {
+                issues.push(StepListIssue::with_file(
+                    INPUT_SCHEMA_FILE,
+                    vec!["properties".to_owned(), prop_name.clone()],
+                    format!(
+                        "Secret input \"{prop_name}\" in {INPUT_SCHEMA_FILE} cannot carry a default or examples."
+                    ),
+                ));
+            }
+        }
+    }
+}
+
+fn validate_draft_2020_12_schema_tree(
+    file: &'static str,
+    val: &Value,
+    path: &[String],
+    is_root: bool,
+    issues: &mut Vec<StepListIssue>,
+) {
+    match val {
+        Value::Object(map) => {
+            if is_root {
+                if let Some(dialect) = map.get("$schema")
+                    && dialect.as_str() != Some(JSON_SCHEMA_DIALECT)
+                {
+                    let mut p = path.to_vec();
+                    p.push("$schema".to_owned());
+                    issues.push(StepListIssue::with_file(
+                        file,
+                        p,
+                        format!("Schema `$schema` must be `{JSON_SCHEMA_DIALECT}`."),
+                    ));
+                }
+                if let Some(root_type) = map.get("type")
+                    && root_type.as_str() != Some("object")
+                {
+                    let mut p = path.to_vec();
+                    p.push("type".to_owned());
+                    issues.push(StepListIssue::with_file(
+                        file,
+                        p,
+                        "Schema root `type` must be `\"object\"`.",
+                    ));
+                }
+            }
+
+            if let Some(req) = map.get("required") {
+                match req.as_array() {
+                    Some(arr) => {
+                        let mut seen = BTreeSet::new();
+                        for (idx, item) in arr.iter().enumerate() {
+                            match item.as_str() {
+                                Some(s) => {
+                                    if !seen.insert(s.to_owned()) {
+                                        let mut p = path.to_vec();
+                                        p.extend(["required".to_owned(), idx.to_string()]);
+                                        issues.push(StepListIssue::with_file(
+                                            file,
+                                            p,
+                                            format!("Duplicate entry `{s}` in `required`."),
+                                        ));
+                                    }
+                                }
+                                None => {
+                                    let mut p = path.to_vec();
+                                    p.extend(["required".to_owned(), idx.to_string()]);
+                                    issues.push(StepListIssue::with_file(
+                                        file,
+                                        p,
+                                        "`required` entries must be strings.",
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        let mut p = path.to_vec();
+                        p.push("required".to_owned());
+                        issues.push(StepListIssue::with_file(
+                            file,
+                            p,
+                            "`required` must be an array of unique strings.",
+                        ));
+                    }
+                }
+            }
+
+            for (k, v) in map {
+                let mut child_path = path.to_vec();
+                child_path.push(k.clone());
+                if matches!(
+                    k.as_str(),
+                    "$id"
+                        | "id"
+                        | "$dynamicRef"
+                        | "$dynamicAnchor"
+                        | "$recursiveRef"
+                        | "$recursiveAnchor"
+                ) {
+                    issues.push(StepListIssue::with_file(
+                        file,
+                        child_path,
+                        format!("Schema keyword `{k}` is forbidden (schemas must be self-contained Draft 2020-12)."),
+                    ));
+                    continue;
+                }
+                if k == "$ref" {
+                    match v.as_str() {
+                        Some(r) if r.starts_with('#') => {}
+                        _ => issues.push(StepListIssue::with_file(
+                            file,
+                            child_path,
+                            "External `$ref` is forbidden; only local `#/...` references are allowed.",
+                        )),
+                    }
+                    continue;
+                }
+                if k == "pattern" {
+                    match v.as_str() {
+                        Some(pattern) => {
+                            if let Err(reason) = check_re2_pattern(pattern) {
+                                issues.push(StepListIssue::with_file(
+                                    file,
+                                    child_path,
+                                    format!("Schema `pattern` must be linear-time RE2: {reason}"),
+                                ));
+                            }
+                        }
+                        None => issues.push(StepListIssue::with_file(
+                            file,
+                            child_path,
+                            "Schema `pattern` must be a string.",
+                        )),
+                    }
+                    continue;
+                }
+                if k == "patternProperties" {
+                    if let Some(pp_map) = v.as_object() {
+                        for (pat_key, sub_schema) in pp_map {
+                            let mut pp_path = child_path.clone();
+                            pp_path.push(pat_key.clone());
+                            if let Err(reason) = check_re2_pattern(pat_key) {
+                                issues.push(StepListIssue::with_file(
+                                    file,
+                                    pp_path.clone(),
+                                    format!(
+                                        "Schema `patternProperties` key must be linear-time RE2: {reason}"
+                                    ),
+                                ));
+                            }
+                            validate_draft_2020_12_schema_tree(
+                                file, sub_schema, &pp_path, false, issues,
+                            );
+                        }
+                    } else {
+                        issues.push(StepListIssue::with_file(
+                            file,
+                            child_path,
+                            "Schema `patternProperties` must be an object.",
+                        ));
+                    }
+                    continue;
+                }
+                if matches!(k.as_str(), "additionalProperties" | "unevaluatedProperties")
+                    && !(v.is_boolean() || v.is_object())
+                {
+                    issues.push(StepListIssue::with_file(
+                        file,
+                        child_path,
+                        format!("Schema `{k}` must be a boolean or JSON Schema object."),
+                    ));
+                    continue;
+                }
+                validate_draft_2020_12_schema_tree(file, v, &child_path, false, issues);
+            }
+        }
+        Value::Array(items) => {
+            for (idx, item) in items.iter().enumerate() {
+                let mut child_path = path.to_vec();
+                child_path.push(idx.to_string());
+                validate_draft_2020_12_schema_tree(file, item, &child_path, false, issues);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+    }
+}
+
+fn toml_item_to_json_value(item: &Item) -> Result<Value, String> {
+    if let Some(val) = item.as_value() {
+        return toml_val_to_json_value(val);
+    }
+    if let Some(tbl) = item.as_table_like() {
+        let mut map = Map::new();
+        for (k, v) in tbl.iter() {
+            map.insert(k.to_owned(), toml_item_to_json_value(v)?);
+        }
+        return Ok(Value::Object(map));
+    }
+    if let Some(aot) = item.as_array_of_tables() {
+        let mut out = Vec::with_capacity(aot.len());
+        for tbl in aot.iter() {
+            let mut map = Map::new();
+            for (k, v) in tbl.iter() {
+                map.insert(k.to_owned(), toml_item_to_json_value(v)?);
+            }
+            out.push(Value::Object(map));
+        }
+        return Ok(Value::Array(out));
+    }
+    Ok(Value::Null)
+}
+
+fn toml_val_to_json_value(val: &TomlValue) -> Result<Value, String> {
+    match val {
+        TomlValue::String(s) => Ok(Value::String(s.value().clone())),
+        TomlValue::Integer(i) => Ok(Value::Number((*i.value()).into())),
+        TomlValue::Float(f) => serde_json::Number::from_f64(*f.value())
+            .map(Value::Number)
+            .ok_or_else(|| "non-finite float".to_owned()),
+        TomlValue::Boolean(b) => Ok(Value::Bool(*b.value())),
+        TomlValue::Datetime(dt) => Ok(Value::String(dt.value().to_string())),
+        TomlValue::Array(arr) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for elem in arr.iter() {
+                out.push(toml_val_to_json_value(elem)?);
+            }
+            Ok(Value::Array(out))
+        }
+        TomlValue::InlineTable(tbl) => {
+            let mut map = Map::new();
+            for (k, v) in tbl.iter() {
+                map.insert(k.to_owned(), toml_val_to_json_value(v)?);
+            }
+            Ok(Value::Object(map))
+        }
+    }
 }
 
 /// Options for one-way import of legacy `#1514` `crawl.json` into `steps.json` (`format = "1"`).
@@ -1718,12 +2893,4 @@ pub fn import_crawl_package_to_step_list(
         next_opts.name = recipe_name;
     }
     Some(import_crawl_json_to_step_list(&crawl_json, &next_opts))
-}
-
-/// Helper: returns true if a `PageAction` is a navigation referencing `input_name`.
-pub fn action_uses_input_as_go_url(action: &crate::ast::PageAction, input_name: &str) -> bool {
-    matches!(
-        &action.kind,
-        PageActionKind::Go { url, .. } if crate::validate::input_names_in(url).iter().any(|n| n == input_name)
-    )
 }

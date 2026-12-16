@@ -4,21 +4,19 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use goodfetch_core::digest::{DigestInputFile, recipe_tree_digest};
 use goodfetch_step_format::{
-    CLOUD_MANIFEST_FILE, CrawlImportOptions, INPUT_SCHEMA_FILE, PackageDataset, PackageFieldRule,
+    CLOUD_MANIFEST_FILE, CrawlImportOptions, EMBEDDED_CONFORMANCE_VECTORS_JSON,
+    EMBEDDED_STEPS_SCHEMA_JSON, INPUT_SCHEMA_FILE, PackageDataset, PackageFieldRule,
     PickedElementSnapshot, RECIPE_MANIFEST_FILE, STEPS_FILE, SequentialStepListIds, StepListCaps,
     StepListPackageOptions, StepListProduct, StepListValidationError, V1UnmappedConstruct,
     build_step_list_package, check_re2_pattern, classify_step_list_v1, clone_action_with_fresh_ids,
     clone_field_with_fresh_ids, clone_step_with_fresh_ids, compute_retry_sleep_seconds,
-    derive_step_list_access, derive_step_list_inputs, import_crawl_package_to_step_list,
-    select_step_list_product, step_list_identity_index, steps_json_schema,
-    steps_json_schema_pretty, target_fingerprint_from_pick, validate_step_list_package,
-    validate_step_list_value,
+    derive_step_list_access, derive_step_list_inputs, host_matches_domains,
+    import_crawl_package_to_step_list, select_step_list_product, step_list_identity_index,
+    steps_json_schema, steps_json_schema_pretty, target_fingerprint_from_pick,
+    validate_step_list_package, validate_step_list_value,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-
-const CONFORMANCE_VECTORS_JSON: &str = include_str!("../conformance/vectors.json");
-const COMMITTED_SCHEMA_JSON: &str = include_str!("../schema/steps.schema.json");
 
 #[derive(Debug, Deserialize)]
 struct VectorSuite {
@@ -103,14 +101,15 @@ struct CrawlImportExpected {
 }
 
 fn load_suite() -> VectorSuite {
-    serde_json::from_str(CONFORMANCE_VECTORS_JSON).expect("valid conformance vectors.json")
+    serde_json::from_str(EMBEDDED_CONFORMANCE_VECTORS_JSON).expect("valid conformance vectors.json")
 }
 
 #[test]
 fn committed_steps_schema_has_zero_drift_from_generator() {
     let generated_pretty = steps_json_schema_pretty();
+    let normalized_committed = EMBEDDED_STEPS_SCHEMA_JSON.replace("\r\n", "\n");
     assert_eq!(
-        COMMITTED_SCHEMA_JSON, generated_pretty,
+        normalized_committed, generated_pretty,
         "schema/steps.schema.json must match steps_json_schema_pretty() with zero drift"
     );
     let generated_val = steps_json_schema();
@@ -602,4 +601,179 @@ fn derive_access_inputs_product_v1_classification_cloning_and_re2_helpers_work()
     assert!(check_re2_pattern(r"(a+)\1").is_err());
     assert!(check_re2_pattern(r"foo(?=bar)").is_err());
     assert!(check_re2_pattern(r"(?<=a)b").is_err());
+}
+
+#[test]
+fn package_validator_enforces_manifest_schema_cross_checks_and_re2_rules() {
+    let suite = load_suite();
+    let fox = suite
+        .packages
+        .iter()
+        .find(|p| p.name == "foxhound-crawl-3-file")
+        .expect("foxhound package");
+    let caps = StepListCaps::default();
+
+    // 1. Product mismatch rejected.
+    let mut wrong_product = fox.files.clone();
+    wrong_product.insert(
+        CLOUD_MANIFEST_FILE.to_owned(),
+        fox.files[CLOUD_MANIFEST_FILE].replace("product = \"foxhound\"", "product = \"collie\""),
+    );
+    assert!(validate_step_list_package(&wrong_product, &caps).is_err());
+
+    // 2. Unknown top-level key & forbidden code-recipe key (`command`) rejected.
+    let mut unknown_key = fox.files.clone();
+    unknown_key.insert(
+        CLOUD_MANIFEST_FILE.to_owned(),
+        format!("extra_flag = true\n{}", fox.files[CLOUD_MANIFEST_FILE]),
+    );
+    assert!(validate_step_list_package(&unknown_key, &caps).is_err());
+
+    let mut code_key = fox.files.clone();
+    code_key.insert(
+        CLOUD_MANIFEST_FILE.to_owned(),
+        format!("main = \"index.js\"\n{}", fox.files[CLOUD_MANIFEST_FILE]),
+    );
+    assert!(validate_step_list_package(&code_key, &caps).is_err());
+
+    // 3. `[access]` mismatch & wildcard site rejected.
+    let mut wildcard_site = fox.files.clone();
+    wildcard_site.insert(
+        CLOUD_MANIFEST_FILE.to_owned(),
+        fox.files[CLOUD_MANIFEST_FILE].replace("sites = [ \"shop.test\" ]", "sites = [ \"*\" ]"),
+    );
+    assert!(validate_step_list_package(&wildcard_site, &caps).is_err());
+
+    let mut missing_secret = fox.files.clone();
+    missing_secret.insert(
+        CLOUD_MANIFEST_FILE.to_owned(),
+        fox.files[CLOUD_MANIFEST_FILE].replace("secrets = [ \"shop_password\" ]\n", ""),
+    );
+    assert!(validate_step_list_package(&missing_secret, &caps).is_err());
+
+    // 4. Non-RE2 `[settings]` crawl.scope.include rejected.
+    let mut bad_scope = fox.files.clone();
+    bad_scope.insert(
+        CLOUD_MANIFEST_FILE.to_owned(),
+        fox.files[CLOUD_MANIFEST_FILE].replace("^/p/[0-9]+$", "(a+)\\1"),
+    );
+    assert!(validate_step_list_package(&bad_scope, &caps).is_err());
+
+    // 5. Forbidden `$id` and non-RE2 `pattern` in Dataset JSON Schema rejected.
+    let mut bad_ds_schema = fox.files.clone();
+    bad_ds_schema.insert(
+        CLOUD_MANIFEST_FILE.to_owned(),
+        fox.files[CLOUD_MANIFEST_FILE].replace(
+            "[datasets.schema]\n",
+            "[datasets.schema]\n\"$id\" = \"https://evil.test/s\"\n",
+        ),
+    );
+    assert!(validate_step_list_package(&bad_ds_schema, &caps).is_err());
+
+    let mut bad_ds_re2 = fox.files.clone();
+    bad_ds_re2.insert(
+        CLOUD_MANIFEST_FILE.to_owned(),
+        fox.files[CLOUD_MANIFEST_FILE].replace(
+            "[datasets.schema]\n",
+            "[datasets.schema]\npattern = \"(a+)\\\\1\"\n",
+        ),
+    );
+    assert!(validate_step_list_package(&bad_ds_re2, &caps).is_err());
+
+    // 5b. `[[inputs]]` mismatch against `steps.json` derived inputs rejected.
+    let mut bad_inputs = fox.files.clone();
+    bad_inputs.insert(
+        CLOUD_MANIFEST_FILE.to_owned(),
+        format!(
+            "{}\n[[inputs]]\nname = \"unrelated\"\nlabel = \"Unrelated\"\ntype = \"text\"\n",
+            fox.files[CLOUD_MANIFEST_FILE]
+        ),
+    );
+    assert!(validate_step_list_package(&bad_inputs, &caps).is_err());
+
+    // 6. Bad `[[field_rules]]` variant rejected.
+    let mut bad_rule = fox.files.clone();
+    bad_rule.insert(
+        CLOUD_MANIFEST_FILE.to_owned(),
+        fox.files[CLOUD_MANIFEST_FILE].replace("rule = \"required\"", "rule = \"nonexistent\""),
+    );
+    assert!(validate_step_list_package(&bad_rule, &caps).is_err());
+
+    // 7. `input.schema.json` forbidden `$id` / wrong dialect rejected.
+    let mut bad_input_schema = fox.files.clone();
+    let mut is_val: Value = serde_json::from_str(&bad_input_schema[INPUT_SCHEMA_FILE]).unwrap();
+    is_val["$schema"] = json!("http://json-schema.org/draft-07/schema#");
+    bad_input_schema.insert(
+        INPUT_SCHEMA_FILE.to_owned(),
+        serde_json::to_string_pretty(&is_val).unwrap(),
+    );
+    assert!(validate_step_list_package(&bad_input_schema, &caps).is_err());
+}
+
+#[test]
+fn host_matches_domains_rejects_userinfo_and_multi_dot_and_camel_case_for_each_requires_domains() {
+    let domains = vec!["shop.test".to_owned()];
+    assert!(host_matches_domains("https://shop.test/a", &domains));
+    assert!(host_matches_domains("https://shop.test./a", &domains));
+    assert!(!host_matches_domains("https://shop.test../a", &domains));
+    assert!(!host_matches_domains("https://user@shop.test/a", &domains));
+    assert!(!host_matches_domains(
+        "https://user:pass@shop.test/a",
+        &domains
+    ));
+
+    // CamelCase `for_each.input.name` used in `go.url` must require `domains`.
+    let camel_doc = json!({
+        "format": "1",
+        "for_each": {
+            "input": {
+                "name": "targetUrls",
+                "type": "list",
+                "label": "Target URLs",
+                "default": ["https://shop.test/a"]
+            }
+        },
+        "steps": [{
+            "id": "st_1",
+            "name": "open",
+            "do": [{ "id": "ac_1", "kind": "go", "url": "%targetUrls%" }]
+        }]
+    });
+    assert!(validate_step_list_value(&camel_doc, &StepListCaps::default()).is_err());
+
+    // Inline inputs inside `when_shows[].do` are derived by `derive_step_list_inputs`.
+    let when_shows_doc = json!({
+        "format": "1",
+        "steps": [{
+            "id": "st_1",
+            "name": "open",
+            "when_shows": [{
+                "shows": {
+                    "target_id": "tg_modal",
+                    "frames": [],
+                    "ladder": [{ "kind": "css", "value": ".modal" }]
+                },
+                "do": [{
+                    "id": "ac_fill_modal",
+                    "kind": "fill",
+                    "target": {
+                        "target_id": "tg_code",
+                        "frames": [],
+                        "ladder": [{ "kind": "css", "value": "input.code" }]
+                    },
+                    "value": "%promo_code%",
+                    "input": {
+                        "name": "promo_code",
+                        "type": "text",
+                        "label": "Promo code"
+                    }
+                }]
+            }],
+            "do": [{ "id": "ac_1", "kind": "go", "url": "https://shop.test/" }]
+        }]
+    });
+    let validated = validate_step_list_value(&when_shows_doc, &StepListCaps::default())
+        .expect("valid when_shows doc");
+    let derived = derive_step_list_inputs(&validated.document);
+    assert!(derived.iter().any(|i| i.name == "promo_code"));
 }

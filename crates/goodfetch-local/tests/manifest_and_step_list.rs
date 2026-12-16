@@ -424,8 +424,7 @@ async fn step_list_dispatch_seam_validates_and_runs_step_lists_cleanly() {
         engine_token: None,
         engine_bin: None,
         headed: false,
-        proxy_profile: None,
-        output_mode: goodfetch_core::OutputMode::Json,
+        proxy_server: None,
         timeout_seconds: None,
     })
     .await
@@ -449,8 +448,7 @@ async fn step_list_dispatch_seam_validates_and_runs_step_lists_cleanly() {
             engine_token: None,
             engine_bin: None,
             headed: false,
-            proxy_profile: None,
-            output_mode: goodfetch_core::OutputMode::Json,
+            proxy_server: None,
             timeout_seconds: None,
         },
         &transport,
@@ -481,8 +479,7 @@ async fn step_list_dispatch_seam_validates_and_runs_step_lists_cleanly() {
             engine_token: None,
             engine_bin: None,
             headed: false,
-            proxy_profile: None,
-            output_mode: goodfetch_core::OutputMode::Json,
+            proxy_server: None,
             timeout_seconds: None,
         },
         &drift_transport,
@@ -508,6 +505,268 @@ async fn step_list_dispatch_seam_validates_and_runs_step_lists_cleanly() {
         StepListError::RecipeManifestCoexistence { .. }
     ));
     assert_eq!(coexist_err.exit_code(), ExitCode::InvalidInput);
+}
+
+#[tokio::test]
+async fn local_step_list_forwards_settings_headed_proxy_and_rejects_secret_input_defaults() {
+    use goodfetch_step_runner::MockProtocolTransport;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let cloud_toml = r#"format = "1"
+product = "collie"
+entry = "steps.json"
+
+[settings]
+"browser.locale" = "fr-FR"
+"#;
+    std::fs::write(tmp.path().join("goodfetch-cloud.toml"), cloud_toml).expect("write toml");
+    std::fs::write(
+        tmp.path().join("steps.json"),
+        serde_json::json!({
+            "format": "1",
+            "steps": [{
+                "id": "st_1",
+                "name": "open",
+                "do": [{ "id": "ac_1", "kind": "go", "url": "https://example.com/" }]
+            }]
+        })
+        .to_string(),
+    )
+    .expect("write steps.json");
+
+    let files = BTreeMap::from([(CLOUD_MANIFEST_FILE.to_owned(), cloud_toml.to_owned())]);
+    let cloud = validated_cloud_copy(&files);
+    assert_eq!(
+        cloud.settings.get("browser.locale"),
+        Some(&serde_json::json!("fr-FR"))
+    );
+
+    // 1. `[settings]`, `--headed` (`browser.headless = false`), and proxy URL (`proxy.server`) forward to run.start!
+    let transport = MockProtocolTransport::new();
+    let outcome = goodfetch_local::step_list::run_step_list_with_transport(
+        StepListRunContext {
+            dir: tmp.path().to_path_buf(),
+            manifest: cloud.clone(),
+            input_json: None,
+            storage_dir: tmp.path().join("storage"),
+            secrets: BTreeMap::new(),
+            parent_env: BTreeMap::new(),
+            engine_url: None,
+            engine_token: None,
+            engine_bin: None,
+            headed: true,
+            proxy_server: Some("http://goodfetch:tok@127.0.0.1:41234".to_owned()),
+            timeout_seconds: None,
+        },
+        &transport,
+    )
+    .await
+    .expect("run with headed + settings + proxy succeeds");
+    assert_eq!(outcome.exit_code, 0);
+    let run_start = transport
+        .calls()
+        .into_iter()
+        .find(|c| c.method == "run.start")
+        .expect("run.start");
+    assert_eq!(
+        run_start.params.pointer("/settings/browser.locale"),
+        Some(&serde_json::json!("fr-FR"))
+    );
+    assert_eq!(
+        run_start.params.pointer("/settings/browser.headless"),
+        Some(&serde_json::json!(false))
+    );
+    assert_eq!(
+        run_start.params.pointer("/settings/proxy.server"),
+        Some(&serde_json::json!("http://goodfetch:tok@127.0.0.1:41234"))
+    );
+
+    // 2. `validate_step_list` delegates to `validate_step_list_package` and refuses leaked secret defaults in `input.schema.json`!
+    std::fs::write(
+        tmp.path().join("input.schema.json"),
+        serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+                "api_key": {
+                    "type": "string",
+                    "writeOnly": true,
+                    "default": "leaked-secret"
+                }
+            }
+        })
+        .to_string(),
+    )
+    .expect("write input.schema.json");
+    let err = validate_step_list(tmp.path(), &cloud)
+        .expect_err("leaked secret default in input.schema.json must be rejected");
+    assert!(matches!(err, StepListError::ValidationFailed { .. }));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn execute_run_step_list_respects_purge_and_preflight_order() {
+    use futures_util::{SinkExt, StreamExt};
+    use goodfetch_core::{CliContext, ConfigPaths, CredentialStoreMode, OutputMode};
+    use goodfetch_local::run::{RunArgs, RunError, execute_run};
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let cfg_tmp = TempDir::new().expect("cfg tempdir");
+    std::fs::write(
+        tmp.path().join("goodfetch-cloud.toml"),
+        "format = \"1\"\nproduct = \"collie\"\nentry = \"steps.json\"\n",
+    )
+    .expect("write manifest");
+    std::fs::write(
+        tmp.path().join("steps.json"),
+        serde_json::json!({
+            "format": "1",
+            "steps": [{
+                "id": "st_1",
+                "name": "open",
+                "do": [{ "id": "ac_1", "kind": "go", "url": "https://example.com/" }]
+            }]
+        })
+        .to_string(),
+    )
+    .expect("write steps.json");
+
+    let storage_dir = tmp.path().join("storage");
+    let ds_default = storage_dir.join("datasets").join("default");
+    std::fs::create_dir_all(&ds_default).expect("create storage dataset");
+    let stale_marker = ds_default.join("000000001.json");
+    std::fs::write(&stale_marker, r#"{"stale":true}"#).expect("write stale");
+
+    let args = RunArgs {
+        dir: Some(tmp.path().to_path_buf()),
+        docker: false,
+        podman: false,
+        dev: false,
+        debug: None,
+        memory: None,
+        cpus: None,
+        timeout: Some(15),
+        proxy: None,
+        headed: true,
+        cloud_sim: false,
+        input: None,
+        input_file: None,
+        env_file: None,
+        purge: true,
+        no_purge: false,
+        pass_token: false,
+        allow_missing_secrets: false,
+        extra_args: Vec::new(),
+    };
+    let ctx = CliContext::new(
+        ConfigPaths::from_dir(cfg_tmp.path().to_path_buf()),
+        OutputMode::Json,
+        CredentialStoreMode::File,
+        None,
+        None,
+        None,
+        "0.1.0",
+    );
+
+    // 1. Pre-flight EngineRequired MUST fail BEFORE `--purge` touches `./storage/`.
+    let empty_env = BTreeMap::new();
+    let err = execute_run(&args, &ctx, &empty_env, None)
+        .await
+        .expect_err("missing engine fails preflight");
+    assert!(matches!(
+        err,
+        RunError::StepList(StepListError::EngineRequired { .. })
+    ));
+    assert!(
+        stale_marker.exists(),
+        "stale marker must NOT be wiped when preflight fails"
+    );
+
+    // 2. With a real loopback WebSocket engine stub, `--purge` wipes stale files and `--headed`
+    //    sets `browser.headless = false` on `run.start`.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    let saw_headless_false = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saw_flag = std::sync::Arc::clone(&saw_headless_false);
+
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept");
+        let mut ws = tokio_tungstenite::accept_async(stream)
+            .await
+            .expect("ws handshake");
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let msg: serde_json::Value = serde_json::from_str(&text).expect("jsonrpc");
+            let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+            let id = msg.get("id").cloned();
+            let result = match method {
+                "hello" => Some(serde_json::json!({ "ok": true })),
+                "run.start" => {
+                    if msg.pointer("/params/settings/browser.headless")
+                        == Some(&serde_json::json!(false))
+                    {
+                        saw_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    Some(serde_json::json!({
+                        "run_id": "run-local-1",
+                        "started_as": "new",
+                        "lifecycle": "running",
+                        "needs": "collie"
+                    }))
+                }
+                "events.subscribe" | "session.on" | "page.on" => None,
+                "run.new_session" => Some(serde_json::json!({ "session_id": "sess-1" })),
+                "session.new_page" => {
+                    Some(serde_json::json!({ "page_id": "page-1", "session_id": "sess-1" }))
+                }
+                "page.goto" => Some(serde_json::json!({
+                    "response": {
+                        "url": "https://example.com/",
+                        "status": 200,
+                        "status_text": "OK",
+                        "headers": {},
+                        "encoding": "utf-8",
+                        "request_id": "req-1",
+                        "from_service_worker": false,
+                        "redirect_chain": []
+                    }
+                })),
+                "session.close" => Some(serde_json::json!({})),
+                "run.finish" => Some(serde_json::json!({ "finished": true })),
+                _ => None,
+            };
+            if let (Some(id), Some(res)) = (id, result) {
+                let frame = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": res
+                });
+                let _ = ws.send(Message::Text(frame.to_string().into())).await;
+                if method == "run.finish" {
+                    break;
+                }
+            }
+        }
+    });
+
+    let mut env = BTreeMap::new();
+    env.insert("GOODFETCH_URL".to_owned(), format!("ws://{addr}"));
+    let report = execute_run(&args, &ctx, &env, None)
+        .await
+        .expect("step-list execute_run succeeds against live ws stub");
+    server.await.expect("server join");
+
+    assert_eq!(report.exit_code, 0);
+    assert_eq!(report.runtime_kind, "step-list");
+    assert!(report.purged);
+    assert!(
+        !stale_marker.exists(),
+        "stale marker must be purged once preflight passes"
+    );
+    assert!(
+        saw_headless_false.load(std::sync::atomic::Ordering::SeqCst),
+        "--headed must forward browser.headless = false"
+    );
 }
 
 fn validated_cloud_copy(

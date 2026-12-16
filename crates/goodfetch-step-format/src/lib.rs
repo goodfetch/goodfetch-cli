@@ -40,6 +40,9 @@ pub use limits::{
     StepListCaps,
 };
 pub use re2::{check_re2_pattern, is_re2_pattern};
+/// Committed canonical conformance vectors JSON (`conformance/vectors.json`).
+pub const EMBEDDED_CONFORMANCE_VECTORS_JSON: &str = include_str!("../conformance/vectors.json");
+
 pub use schema::{EMBEDDED_STEPS_SCHEMA_JSON, steps_json_schema, steps_json_schema_pretty};
 pub use v1::{
     StepListV1Classification, V1UnmappedConstruct, V1UnmappedFinding, classify_step_list_v1,

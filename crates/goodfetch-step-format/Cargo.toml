@@ -10,17 +10,17 @@ publish.workspace = true
 description = "Canonical AST, validation, caps, RE2 checks, access/inputs derivation, JSON Schema, and conformance vectors for Goodfetch step-list Recipes (steps.json, format = \"1\")."
 
 [dependencies]
-indexmap = { version = "2.15.0", features = ["serde"] }
-regex = "1.13.1"
+indexmap.workspace = true
+regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-toml_edit = "0.25.21"
-url = "2.5.9"
+toml_edit.workspace = true
+url.workspace = true
 
 [dev-dependencies]
 goodfetch-core.workspace = true
-jsonschema = { version = "0.45.0", default-features = false }
+jsonschema.workspace = true
 
 [lints]
 workspace = true

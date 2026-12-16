@@ -310,6 +310,20 @@ impl StepListInput {
         matches!(self.spec, StepListInputSpec::Secret { .. })
     }
 
+    pub const fn type_name(&self) -> &'static str {
+        match &self.spec {
+            StepListInputSpec::Text { .. } => "text",
+            StepListInputSpec::Url { .. } => "url",
+            StepListInputSpec::Integer { .. } => "integer",
+            StepListInputSpec::Number { .. } => "number",
+            StepListInputSpec::Boolean { .. } => "boolean",
+            StepListInputSpec::Choice { .. } => "choice",
+            StepListInputSpec::List { .. } => "list",
+            StepListInputSpec::Secret { .. } => "secret",
+            StepListInputSpec::SecretValue { .. } => "secret_value",
+        }
+    }
+
     pub fn domains(&self) -> Option<&[String]> {
         match &self.spec {
             StepListInputSpec::Url { domains, .. } | StepListInputSpec::Secret { domains, .. } => {

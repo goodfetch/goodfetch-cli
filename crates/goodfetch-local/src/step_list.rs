@@ -2,17 +2,16 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use goodfetch_core::{ExitCode, OutputMode};
+use goodfetch_core::ExitCode;
 use goodfetch_step_format::{
-    INPUT_SCHEMA_FILE, RECIPE_MANIFEST_FILE, StepListCaps, StepListProduct,
-    StepListValidationError, classify_step_list_v1, derive_step_list_access,
-    derive_step_list_inputs, select_step_list_product, validate_step_list_str,
+    CLOUD_MANIFEST_FILE, INPUT_SCHEMA_FILE, RECIPE_MANIFEST_FILE, STEPS_FILE, StepListCaps,
+    StepListProduct, StepListValidationError, validate_step_list_package,
 };
 use goodfetch_step_runner::{
-    CompiledStepList, DriftFailure, PackageManifestConfig, ProtocolTransport, QualityReport,
-    RuleQualityResult, RunnerDatasetDecl, RunnerFieldRule, RunnerRuleFormat, RunnerVerdict,
-    STEP_RUNNER_VERSION, StdioTransport, StepRunInput, StepRunner, StepRunnerError,
-    WebSocketTransport, protocol_product_of,
+    ATTACHED_ENGINE_SUBCOMMAND, CompiledStepList, DriftFailure, PackageManifestConfig,
+    ProtocolTransport, QualityReport, RuleQualityResult, RunnerDatasetDecl, RunnerFieldRule,
+    RunnerRuleFormat, RunnerVerdict, STEP_RUNNER_VERSION, StdioTransport, StepRunInput, StepRunner,
+    StepRunnerError, WebSocketTransport, protocol_product_of,
 };
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
@@ -100,11 +99,6 @@ pub enum StepListError {
 
     #[error("Step-list execution failed: {message}")]
     ExecutionFailed { message: String },
-
-    #[error(
-        "Step-list {operation} requires the step-runner module, which is not yet linked in this build."
-    )]
-    RunnerUnavailable { operation: &'static str },
 }
 
 impl StepListError {
@@ -122,9 +116,7 @@ impl StepListError {
             | Self::UnmappedV1Constructs { .. }
             | Self::ProductMismatch { .. } => ExitCode::InvalidInput,
             Self::EngineRequired { .. } => ExitCode::NotFound,
-            Self::EgressRefused { .. }
-            | Self::ExecutionFailed { .. }
-            | Self::RunnerUnavailable { .. } => ExitCode::General,
+            Self::EgressRefused { .. } | Self::ExecutionFailed { .. } => ExitCode::General,
         }
     }
 
@@ -144,7 +136,6 @@ impl StepListError {
             Self::EngineRequired { .. } => "engine_required",
             Self::EgressRefused { .. } => "egress_refused",
             Self::ExecutionFailed { .. } => "step_list_run_failed",
-            Self::RunnerUnavailable { .. } => "step_list_unavailable",
         }
     }
 }
@@ -187,8 +178,7 @@ pub struct StepListRunContext {
     pub engine_token: Option<SecretString>,
     pub engine_bin: Option<PathBuf>,
     pub headed: bool,
-    pub proxy_profile: Option<String>,
-    pub output_mode: OutputMode,
+    pub proxy_server: Option<String>,
     pub timeout_seconds: Option<u64>,
 }
 
@@ -237,7 +227,7 @@ pub fn check_raw_format_major(raw: &RawStepListFormat) -> Result<(), StepListErr
 }
 
 /// Validates a step-list Recipe directory (`goodfetch-cloud.toml` + `steps.json` [+ optional
-/// `input.schema.json`]) via `goodfetch-step-format`.
+/// `input.schema.json`]) by delegating package/schema checks to `goodfetch-step-format`.
 pub fn validate_step_list(
     dir: &Path,
     manifest: &CloudManifest,
@@ -252,11 +242,12 @@ pub fn validate_step_list(
     }
 
     let steps_path = dir.join(STEPS_ENTRY_FILE);
-    let raw = fs::read_to_string(&steps_path).map_err(|_| StepListError::MissingStepsFile {
-        path: steps_path.clone(),
-    })?;
+    let raw_steps =
+        fs::read_to_string(&steps_path).map_err(|_| StepListError::MissingStepsFile {
+            path: steps_path.clone(),
+        })?;
     let parsed: Value =
-        serde_json::from_str(&raw).map_err(|err| StepListError::InvalidStepsJson {
+        serde_json::from_str(&raw_steps).map_err(|err| StepListError::InvalidStepsJson {
             path: steps_path.clone(),
             reason: err.to_string(),
         })?;
@@ -267,17 +258,60 @@ pub fn validate_step_list(
         });
     }
 
-    let validated = validate_step_list_str(&raw, &StepListCaps::default())
-        .map_err(map_format_validation_error)?;
+    let cloud_path = dir.join(CLOUD_MANIFEST_FILE);
+    let cloud_toml = if cloud_path.is_file() {
+        fs::read_to_string(&cloud_path).map_err(|err| StepListError::ValidationFailed {
+            message: format!("failed to read `{CLOUD_MANIFEST_FILE}`: {err}"),
+        })?
+    } else {
+        format!(
+            "format = \"{}\"\nproduct = \"{}\"\nentry = \"{STEPS_ENTRY_FILE}\"\n",
+            manifest.format.as_deref().unwrap_or(SUPPORTED_FORMAT_MAJOR),
+            declared_product.as_str(),
+        )
+    };
 
-    let classification = classify_step_list_v1(&validated.document);
-    if !classification.runnable_in_v1 {
-        let constructs: Vec<String> = classification
+    let mut pkg_files = BTreeMap::new();
+    pkg_files.insert(CLOUD_MANIFEST_FILE.to_owned(), cloud_toml);
+    pkg_files.insert(STEPS_FILE.to_owned(), raw_steps);
+
+    let input_schema_path = dir.join(INPUT_SCHEMA_FILE);
+    if input_schema_path.is_file() {
+        let raw_schema = fs::read_to_string(&input_schema_path).map_err(|err| {
+            StepListError::ValidationFailed {
+                message: format!("failed to read `{INPUT_SCHEMA_FILE}`: {err}"),
+            }
+        })?;
+        pkg_files.insert(INPUT_SCHEMA_FILE.to_owned(), raw_schema);
+    }
+
+    let pkg = validate_step_list_package(&pkg_files, &StepListCaps::default()).map_err(|err| {
+        if let StepListValidationError::Invalid(ref issues) = err
+            && issues.iter().any(|i| {
+                i.file.as_deref() == Some(CLOUD_MANIFEST_FILE) && i.path.as_slice() == ["product"]
+            })
+        {
+            let derived = match declared_product {
+                Product::Collie => Product::Foxhound,
+                Product::Foxhound => Product::Collie,
+            };
+            return StepListError::ProductMismatch {
+                declared: declared_product,
+                derived,
+            };
+        }
+        map_format_validation_error(err)
+    })?;
+
+    if !pkg.v1.runnable_in_v1 {
+        let constructs: Vec<String> = pkg
+            .v1
             .unmapped
             .iter()
             .map(|f| f.construct.as_str().to_owned())
             .collect();
-        let details = classification
+        let details = pkg
+            .v1
             .unmapped
             .iter()
             .map(|f| format!("{} ({})", f.construct.as_str(), f.path.join(".")))
@@ -289,8 +323,7 @@ pub fn validate_step_list(
         });
     }
 
-    let derived_product =
-        local_product_from_step_format(select_step_list_product(&validated.document));
+    let derived_product = local_product_from_step_format(pkg.product);
     if declared_product != derived_product {
         return Err(StepListError::ProductMismatch {
             declared: declared_product,
@@ -298,37 +331,15 @@ pub fn validate_step_list(
         });
     }
 
-    let input_schema_path = dir.join(INPUT_SCHEMA_FILE);
-    if input_schema_path.is_file() {
-        let raw_schema = fs::read_to_string(&input_schema_path).map_err(|err| {
-            StepListError::ValidationFailed {
-                message: format!("failed to read `{INPUT_SCHEMA_FILE}`: {err}"),
-            }
-        })?;
-        let schema_val: Value =
-            serde_json::from_str(&raw_schema).map_err(|err| StepListError::ValidationFailed {
-                message: format!("`{INPUT_SCHEMA_FILE}` is not valid JSON: {err}"),
-            })?;
-        if !schema_val.is_object() {
-            return Err(StepListError::ValidationFailed {
-                message: format!("`{INPUT_SCHEMA_FILE}` root value must be a JSON object"),
-            });
-        }
-    }
-
-    let derived_access = derive_step_list_access(&validated.document);
-    let derived_inputs: Vec<String> = derive_step_list_inputs(&validated.document)
-        .into_iter()
-        .map(|i| i.name)
-        .collect();
+    let derived_inputs: Vec<String> = pkg.inputs.into_iter().map(|i| i.name).collect();
 
     Ok(StepListValidation {
-        format: validated.document.format,
+        format: pkg.steps.format,
         product: derived_product,
         entry: STEPS_ENTRY_FILE.to_owned(),
         runnable_in_v1: true,
-        derived_sites: derived_access.sites,
-        derived_secrets: derived_access.secrets,
+        derived_sites: pkg.access.sites,
+        derived_secrets: pkg.access.secrets,
         derived_inputs,
     })
 }
@@ -346,11 +357,17 @@ pub async fn run_step_list(ctx: StepListRunContext) -> Result<StepListRunOutcome
             })?;
         execute_compiled_step_list(&compiled, declared_product, ctx, &transport).await
     } else if let Some(bin) = ctx.engine_bin.clone() {
-        let transport = StdioTransport::spawn(&bin, &["stdio"], proto_product)
-            .await
-            .map_err(|err| StepListError::ExecutionFailed {
-                message: err.to_string(),
-            })?;
+        let env_opt = (!ctx.parent_env.is_empty()).then_some(&ctx.parent_env);
+        let transport = StdioTransport::spawn_with_env(
+            &bin,
+            &[ATTACHED_ENGINE_SUBCOMMAND],
+            env_opt,
+            proto_product,
+        )
+        .await
+        .map_err(|err| StepListError::ExecutionFailed {
+            message: err.to_string(),
+        })?;
         let res = execute_compiled_step_list(&compiled, declared_product, ctx, &transport).await;
         transport.shutdown().await;
         res
@@ -389,7 +406,17 @@ fn prepare_step_list_run(
             path: steps_path.clone(),
         })?;
 
-    let manifest_cfg = manifest_config_from_cloud(&ctx.manifest);
+    let mut manifest_cfg = manifest_config_from_cloud(&ctx.manifest);
+    if ctx.headed {
+        manifest_cfg
+            .settings
+            .insert("browser.headless".to_owned(), Value::Bool(false));
+    }
+    if let Some(ref server) = ctx.proxy_server {
+        manifest_cfg
+            .settings
+            .insert("proxy.server".to_owned(), Value::String(server.clone()));
+    }
     let compiled = CompiledStepList::compile(&raw_steps, manifest_cfg, &StepListCaps::default())
         .map_err(map_runner_error)?;
 
@@ -426,7 +453,7 @@ async fn execute_compiled_step_list<T: ProtocolTransport + ?Sized>(
         storage_dir: Some(ctx.storage_dir),
         run_id: None,
         timeout_ms: ctx.timeout_seconds.map(|s| s.saturating_mul(1000)),
-        simulate_retry_sleep: true,
+        skip_retry_sleep: false,
     };
 
     match StepRunner::execute(compiled, run_input, transport).await {
@@ -523,7 +550,7 @@ fn manifest_config_from_cloud(manifest: &CloudManifest) -> PackageManifestConfig
         primary_dataset: manifest.primary_dataset.clone(),
         field_rules,
         declared_sites,
-        settings: Map::new(),
+        settings: manifest.settings.clone(),
     }
 }
 

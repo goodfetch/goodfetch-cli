@@ -231,12 +231,7 @@ impl CompiledQualityPlan {
             let validator = match &ds.schema {
                 Some(schema_json) => {
                     has_schema = true;
-                    let built = jsonschema::draft202012::new(schema_json).map_err(|err| {
-                        StepRunnerError::SchemaCompile {
-                            dataset: ds.name.clone(),
-                            message: err.to_string(),
-                        }
-                    })?;
+                    let built = crate::compile::compile_json_schema(&ds.name, schema_json)?;
                     schema_compiles += 1;
                     Some(built)
                 }

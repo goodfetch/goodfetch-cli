@@ -265,8 +265,8 @@ pub fn input_names_in(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Returns `true` when `url` is an `http://` or `https://` URL whose host matches at least one
-/// entry in `domains` (exact hostname or subdomain).
+/// Returns `true` when `url` is an `http://` or `https://` URL with no userinfo whose host
+/// matches at least one entry in `domains` (exact hostname or subdomain).
 pub fn host_matches_domains(url: &str, domains: &[String]) -> bool {
     let Ok(parsed) = Url::parse(url) else {
         return false;
@@ -274,14 +274,23 @@ pub fn host_matches_domains(url: &str, domains: &[String]) -> bool {
     if !matches!(parsed.scheme(), "http" | "https") {
         return false;
     }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
     let Some(raw_host) = parsed.host_str() else {
         return false;
     };
     let hostname = raw_host.to_ascii_lowercase();
-    let hostname = hostname.trim_end_matches('.');
+    let hostname = hostname.strip_suffix('.').unwrap_or(&hostname);
+    if hostname.is_empty() || hostname.ends_with('.') {
+        return false;
+    }
     domains.iter().any(|domain| {
         let normalized = domain.to_ascii_lowercase();
-        let normalized = normalized.trim_end_matches('.');
+        let normalized = normalized.strip_suffix('.').unwrap_or(&normalized);
+        if normalized.is_empty() || normalized.ends_with('.') {
+            return false;
+        }
         hostname == normalized
             || (hostname.len() > normalized.len()
                 && hostname.ends_with(normalized)
@@ -1393,7 +1402,9 @@ fn validate_document_semantics(
                 .flatten()
                 .flat_map(|r| r.actions.iter());
             step_acts.chain(ws_acts).any(|action| match &action.kind {
-                PageActionKind::Go { url, .. } => input_names_in(url).iter().any(|n| n == fe_name),
+                PageActionKind::Go { url, .. } => {
+                    placeholder_names_in(url).iter().any(|n| n == fe_name)
+                }
                 _ => false,
             })
         });

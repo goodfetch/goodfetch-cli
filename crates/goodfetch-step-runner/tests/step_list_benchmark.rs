@@ -1,5 +1,6 @@
 use std::fs;
 
+use goodfetch_protocol::foxhound::frontier::MatchedLink;
 use goodfetch_protocol::page::read::PageRead;
 use goodfetch_step_format::{StepListCaps, StepListProduct};
 use goodfetch_step_runner::{
@@ -7,6 +8,7 @@ use goodfetch_step_runner::{
     STEP_RUNNER_VERSION, StepRunInput, StepRunner,
 };
 use serde_json::json;
+use std::collections::BTreeMap;
 use tempfile::tempdir;
 
 /// Counted-work benchmark for the `Step-list execution` shared path.
@@ -100,6 +102,10 @@ max = 5
             {
                 "id": "st_extract_item",
                 "name": "extract_item",
+                "only_if": {
+                    "is": "url matches",
+                    "matches": "https://bench.example.com/item/*"
+                },
                 "do": [
                     {
                         "id": "ac_expand",
@@ -185,6 +191,14 @@ max = 5
                             }
                         }
                     }
+                ],
+                "follow": [
+                    {
+                        "links": "a.related",
+                        "label": "extract_item",
+                        "include": ["^https://bench\\.example\\.com/related/[0-9]+$"],
+                        "exclude": ["/draft"]
+                    }
                 ]
             }
         ]
@@ -208,8 +222,8 @@ max = 5
         "dataset JSON Schema compiled exactly once at startup"
     );
     assert_eq!(
-        compiled.compile_metrics.regex_compiles, 1,
-        "clean RE2 regex compiled exactly once at startup"
+        compiled.compile_metrics.regex_compiles, 4,
+        "1 clean RE2 + 1 url-matches glob + 2 follow include/exclude regexes compiled ONCE at startup"
     );
 
     // Drop the package directory before execution to prove physically that 0 manifest/config reads
@@ -219,6 +233,15 @@ max = 5
     let transport = MockProtocolTransport::new();
     for i in 1..=5 {
         let url = format!("https://bench.example.com/item/{i}");
+        transport.set_links_for_url(
+            &url,
+            vec![MatchedLink {
+                href: Some("/related/draft".to_owned()),
+                url: Some("https://bench.example.com/related/draft".to_owned()),
+                text: "Draft".to_owned(),
+                attributes: BTreeMap::new(),
+            }],
+        );
         transport.push_page_read_for_url(
             &url,
             PageRead {

@@ -1,20 +1,98 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
+use std::net::IpAddr;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use goodfetch_step_format::{
-    CLOUD_MANIFEST_FILE, FieldSeveral, RECIPE_MANIFEST_FILE, STEPS_FILE, StepCondition,
-    StepListCaps, StepListDocument, StepListProduct, classify_step_list_v1,
-    derive_step_list_access, select_step_list_product, validate_step_list_str,
+    CLOUD_MANIFEST_FILE, FieldSeveral, INPUT_SCHEMA_FILE, RECIPE_MANIFEST_FILE, STEPS_FILE,
+    StepCondition, StepListCaps, StepListDocument, StepListProduct, derive_step_list_access,
+    is_valid_host, is_valid_step_name, select_step_list_product, validate_step_list_package,
+    validate_step_list_str,
 };
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use toml_edit::DocumentMut;
 
 use crate::clean::{CompiledCleanStep, compile_clean_steps};
 use crate::error::StepRunnerError;
 use crate::quality::{CompiledQualityPlan, RunnerDatasetDecl, RunnerFieldRule, RunnerRuleFormat};
+
+// ============================================================================
+// Real atomic work-counter instrumentation (F14)
+// ============================================================================
+
+static MANIFEST_READS_TOTAL: AtomicU64 = AtomicU64::new(0);
+static SCHEMA_COMPILES_TOTAL: AtomicU64 = AtomicU64::new(0);
+static REGEX_COMPILES_TOTAL: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+static GATEWAY_OR_DB_CALLS_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// Task-scoped atomic counters captured across `StepRunner::execute` so counted-work benchmarks
+/// observe real runtime compiles, manifest reads, or gateway/DB calls (and remain isolated across
+/// parallel async tests).
+#[derive(Debug, Default)]
+pub struct TaskWorkCounters {
+    pub manifest_reads: AtomicU64,
+    pub schema_compiles: AtomicU64,
+    pub regex_compiles: AtomicU64,
+    pub gateway_or_db_calls: AtomicU64,
+}
+
+tokio::task_local! {
+    static ACTIVE_RUN_COUNTERS: Arc<TaskWorkCounters>;
+}
+
+/// Runs `fut` inside an instrumented `TaskWorkCounters` scope and returns both the future's result
+/// and the real counters observed during execution.
+pub(crate) async fn scope_run_counters<F, R>(fut: F) -> (R, Arc<TaskWorkCounters>)
+where
+    F: std::future::Future<Output = R>,
+{
+    let counters = Arc::new(TaskWorkCounters::default());
+    let res = ACTIVE_RUN_COUNTERS.scope(Arc::clone(&counters), fut).await;
+    (res, counters)
+}
+
+/// Canonical instrumented regex compiler used across `goodfetch-step-runner`.
+pub(crate) fn compile_regex(pattern: &str) -> Result<Regex, StepRunnerError> {
+    REGEX_COMPILES_TOTAL.fetch_add(1, Ordering::Relaxed);
+    let _ = ACTIVE_RUN_COUNTERS.try_with(|c| c.regex_compiles.fetch_add(1, Ordering::Relaxed));
+    Regex::new(pattern).map_err(|err| StepRunnerError::RegexCompile {
+        pattern: pattern.to_owned(),
+        message: err.to_string(),
+    })
+}
+
+/// Canonical instrumented Draft 2020-12 JSON Schema compiler used across `goodfetch-step-runner`.
+pub(crate) fn compile_json_schema(
+    dataset_name: &str,
+    schema: &Value,
+) -> Result<jsonschema::Validator, StepRunnerError> {
+    SCHEMA_COMPILES_TOTAL.fetch_add(1, Ordering::Relaxed);
+    let _ = ACTIVE_RUN_COUNTERS.try_with(|c| c.schema_compiles.fetch_add(1, Ordering::Relaxed));
+    jsonschema::draft202012::new(schema).map_err(|err| StepRunnerError::SchemaCompile {
+        dataset: dataset_name.to_owned(),
+        message: err.to_string(),
+    })
+}
+
+/// Canonical instrumented manifest reader used when loading `goodfetch-cloud.toml`.
+pub(crate) fn read_manifest_file(path: &Path) -> Result<String, StepRunnerError> {
+    MANIFEST_READS_TOTAL.fetch_add(1, Ordering::Relaxed);
+    let _ = ACTIVE_RUN_COUNTERS.try_with(|c| c.manifest_reads.fetch_add(1, Ordering::Relaxed));
+    fs::read_to_string(path)
+        .map_err(|err| StepRunnerError::Io(format!("failed to read `{}`: {err}", path.display())))
+}
+
+/// Records a gateway or database call in tests verifying counter wiring.
+#[cfg(test)]
+pub(crate) fn record_gateway_or_db_call() {
+    GATEWAY_OR_DB_CALLS_TOTAL.fetch_add(1, Ordering::Relaxed);
+    let _ = ACTIVE_RUN_COUNTERS.try_with(|c| c.gateway_or_db_calls.fetch_add(1, Ordering::Relaxed));
+}
 
 /// Pre-compiled configuration parsed once from `goodfetch-cloud.toml`.
 #[derive(Debug, Clone, Default)]
@@ -61,9 +139,10 @@ pub struct CompiledStepList {
 }
 
 impl CompiledStepList {
-    /// Reads `goodfetch-cloud.toml` and `steps.json` strictly read-only from `package_dir` ONCE,
-    /// validates the step list against `caps`, rejects unmapped v1 constructs, and pre-compiles
-    /// all schemas and regular expressions.
+    /// Reads `goodfetch-cloud.toml`, `steps.json`, and optional `input.schema.json` strictly
+    /// read-only from `package_dir` ONCE, validates the full package via
+    /// `validate_step_list_package`, rejects unmapped v1 constructs, and pre-compiles all schemas
+    /// and regular expressions.
     pub fn load_package_readonly(
         package_dir: &Path,
         caps: &StepListCaps,
@@ -80,40 +159,64 @@ impl CompiledStepList {
         }
 
         let manifest_path = package_dir.join(CLOUD_MANIFEST_FILE);
-        let manifest_cfg = if manifest_path.is_file() {
-            let raw_toml = fs::read_to_string(&manifest_path)
-                .map_err(|err| StepRunnerError::Io(err.to_string()))?;
-            load_manifest_config_from_toml(&raw_toml)?
-        } else {
-            PackageManifestConfig::default()
-        };
+        if !manifest_path.is_file() {
+            return Err(StepRunnerError::InvalidInput {
+                name: CLOUD_MANIFEST_FILE.to_owned(),
+                message: format!(
+                    "step-list package requires `{CLOUD_MANIFEST_FILE}` in `{}`",
+                    package_dir.display()
+                ),
+            });
+        }
+
+        let manifest_reads_before = MANIFEST_READS_TOTAL.load(Ordering::Relaxed);
+        let raw_toml = read_manifest_file(&manifest_path)?;
+        let manifest_reads_delta =
+            MANIFEST_READS_TOTAL.load(Ordering::Relaxed) - manifest_reads_before;
 
         let steps_path = package_dir.join(STEPS_FILE);
         let raw_steps = fs::read_to_string(&steps_path).map_err(|err| {
             StepRunnerError::Io(format!("failed to read `{}`: {err}", steps_path.display()))
         })?;
 
+        let mut pkg_files = BTreeMap::new();
+        pkg_files.insert(CLOUD_MANIFEST_FILE.to_owned(), raw_toml.clone());
+        pkg_files.insert(STEPS_FILE.to_owned(), raw_steps.clone());
+
+        let input_schema_path = package_dir.join(INPUT_SCHEMA_FILE);
+        if input_schema_path.is_file() {
+            let raw_input_schema = fs::read_to_string(&input_schema_path).map_err(|err| {
+                StepRunnerError::Io(format!(
+                    "failed to read `{}`: {err}",
+                    input_schema_path.display()
+                ))
+            })?;
+            pkg_files.insert(INPUT_SCHEMA_FILE.to_owned(), raw_input_schema);
+        }
+
+        let _pkg_validation = validate_step_list_package(&pkg_files, caps)?;
+        let manifest_cfg = load_manifest_config_from_toml(&raw_toml)?;
+
         let mut compiled = Self::compile(&raw_steps, manifest_cfg, caps)?;
-        compiled.compile_metrics.manifest_reads = u64::from(manifest_path.is_file());
+        compiled.compile_metrics.manifest_reads = manifest_reads_delta;
         Ok(compiled)
     }
 
     /// Validates `steps_json` against `caps`, verifies v1 runnability, derives product/access,
-    /// and compiles all schemas and regexes ONCE before execution starts.
+    /// validates declared domains & dataset names, and compiles all schemas and regexes ONCE
+    /// before execution starts.
     pub fn compile(
         steps_json: &str,
         manifest: PackageManifestConfig,
         caps: &StepListCaps,
     ) -> Result<Self, StepRunnerError> {
         let validation = validate_step_list_str(steps_json, caps)?;
-        let document = validation.document;
-
-        let classification = classify_step_list_v1(&document);
-        if !classification.runnable_in_v1 {
+        if !validation.v1.runnable_in_v1 {
             return Err(StepRunnerError::UnmappedV1Constructs(
-                classification.unmapped,
+                validation.v1.unmapped,
             ));
         }
+        let document = validation.document;
 
         let product = select_step_list_product(&document);
         let derived_access = derive_step_list_access(&document);
@@ -124,11 +227,43 @@ impl CompiledStepList {
         }
         for host in &manifest.declared_sites {
             let trimmed = host.trim().to_ascii_lowercase();
-            if !trimmed.is_empty() {
-                domain_set.insert(trimmed);
+            if trimmed.is_empty() {
+                continue;
             }
+            if !is_valid_host(&trimmed) || trimmed.parse::<IpAddr>().is_ok() {
+                return Err(StepRunnerError::InvalidInput {
+                    name: "access.sites".to_owned(),
+                    message: format!(
+                        "invalid declared site `{host}`: must be a valid hostname (no wildcards or IP literals)"
+                    ),
+                });
+            }
+            domain_set.insert(trimmed);
         }
         let allowed_domains: Vec<String> = domain_set.into_iter().collect();
+
+        // Validate dataset names (prevent path traversal).
+        if let Some(ref primary) = manifest.primary_dataset
+            && !is_valid_step_name(primary)
+        {
+            return Err(StepRunnerError::InvalidInput {
+                name: "primary_dataset".to_owned(),
+                message: format!(
+                    "invalid dataset name `{primary}`: must match `^[a-z][a-z0-9_-]*$`"
+                ),
+            });
+        }
+        for ds in &manifest.datasets {
+            if !is_valid_step_name(&ds.name) {
+                return Err(StepRunnerError::InvalidInput {
+                    name: "datasets".to_owned(),
+                    message: format!(
+                        "invalid dataset name `{}`: must match `^[a-z][a-z0-9_-]*$`",
+                        ds.name
+                    ),
+                });
+            }
+        }
 
         let primary_dataset = manifest
             .primary_dataset
@@ -211,22 +346,14 @@ impl CompiledStepList {
                     let mut patterns = CompiledFollowPatterns::default();
                     if let Some(inc) = &follow.include {
                         for p in inc {
-                            let re =
-                                Regex::new(p).map_err(|err| StepRunnerError::RegexCompile {
-                                    pattern: p.clone(),
-                                    message: err.to_string(),
-                                })?;
+                            let re = compile_regex(p)?;
                             regex_compiles += 1;
                             patterns.include.push(re);
                         }
                     }
                     if let Some(exc) = &follow.exclude {
                         for p in exc {
-                            let re =
-                                Regex::new(p).map_err(|err| StepRunnerError::RegexCompile {
-                                    pattern: p.clone(),
-                                    message: err.to_string(),
-                                })?;
+                            let re = compile_regex(p)?;
                             regex_compiles += 1;
                             patterns.exclude.push(re);
                         }
@@ -237,22 +364,27 @@ impl CompiledStepList {
             }
         }
 
-        if let Some(seeds) = &document.seeds {
-            for seed in seeds {
-                if let goodfetch_step_format::Seed::Sitemap { rules, .. } = seed {
-                    for rule in rules {
-                        if !compiled_url_globs.contains_key(&rule.pattern) {
-                            let re = compile_url_glob(&rule.pattern)?;
-                            regex_compiles += 1;
-                            compiled_url_globs.insert(rule.pattern.clone(), re);
-                        }
+        // When `for_each` is active and a Dataset schema declares `additionalProperties: false`,
+        // extend a schema copy with `_item_index` and `_item_value` so strict schemas remain strict
+        // for all other unknown fields while allowing `for_each` row tagging in both QualitySession
+        // and Foxhound `crawl_request.push`.
+        let effective_datasets: Vec<RunnerDatasetDecl> = if document.for_each.is_some() {
+            manifest
+                .datasets
+                .into_iter()
+                .map(|mut ds| {
+                    if let Some(schema) = ds.schema.take() {
+                        ds.schema = Some(extend_schema_for_for_each(schema));
                     }
-                }
-            }
-        }
+                    ds
+                })
+                .collect()
+        } else {
+            manifest.datasets
+        };
 
         let quality_plan = CompiledQualityPlan::compile(
-            &manifest.datasets,
+            &effective_datasets,
             Some(primary_dataset.as_str()),
             &manifest.field_rules,
         )?;
@@ -264,7 +396,7 @@ impl CompiledStepList {
             allowed_domains,
             derived_secrets: derived_access.secrets,
             primary_dataset,
-            datasets: manifest.datasets,
+            datasets: effective_datasets,
             field_rules: manifest.field_rules,
             settings: manifest.settings,
             compile_metrics: CompileMetrics {
@@ -305,7 +437,27 @@ impl CompiledStepList {
     }
 }
 
-/// Compiles a URL glob (`*`, `**`, `?`) into a linear-time `Regex` ONCE at startup.
+fn extend_schema_for_for_each(mut schema: Value) -> Value {
+    if let Some(obj) = schema.as_object_mut()
+        && obj.get("additionalProperties").and_then(Value::as_bool) == Some(false)
+    {
+        let props = obj
+            .entry("properties".to_owned())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if let Some(props_map) = props.as_object_mut() {
+            props_map
+                .entry("_item_index".to_owned())
+                .or_insert_with(|| json!({ "type": "integer", "minimum": 0 }));
+            props_map
+                .entry("_item_value".to_owned())
+                .or_insert_with(|| json!({ "type": "string" }));
+        }
+    }
+    schema
+}
+
+/// Compiles a URL glob (`*` / `**` -> `.*`, `?` -> `[^/]`) into a linear-time `Regex` ONCE at
+/// startup, matching multi-segment URL glob semantics.
 pub fn compile_url_glob(glob: &str) -> Result<Regex, StepRunnerError> {
     let mut pattern = String::with_capacity(glob.len() * 2 + 2);
     pattern.push('^');
@@ -314,13 +466,10 @@ pub fn compile_url_glob(glob: &str) -> Result<Regex, StepRunnerError> {
     while i < chars.len() {
         match chars[i] {
             '*' => {
-                if chars.get(i + 1) == Some(&'*') {
-                    pattern.push_str(".*");
-                    i += 2;
-                } else {
-                    pattern.push_str("[^/]*");
+                while i < chars.len() && chars[i] == '*' {
                     i += 1;
                 }
+                pattern.push_str(".*");
             }
             '?' => {
                 pattern.push_str("[^/]");
@@ -333,13 +482,14 @@ pub fn compile_url_glob(glob: &str) -> Result<Regex, StepRunnerError> {
         }
     }
     pattern.push('$');
-    Regex::new(&pattern).map_err(|err| StepRunnerError::RegexCompile {
+    compile_regex(&pattern).map_err(|_| StepRunnerError::RegexCompile {
         pattern: glob.to_owned(),
-        message: err.to_string(),
+        message: "invalid URL glob pattern".to_owned(),
     })
 }
 
-/// Parses `goodfetch-cloud.toml` read-only into a `PackageManifestConfig`.
+/// Parses `goodfetch-cloud.toml` read-only into a `PackageManifestConfig`, validating dataset
+/// names, `[settings]`, and strict `[[field_rules]]`.
 pub fn load_manifest_config_from_toml(
     raw_toml: &str,
 ) -> Result<PackageManifestConfig, StepRunnerError> {
@@ -352,8 +502,33 @@ pub fn load_manifest_config_from_toml(
 
     let mut cfg = PackageManifestConfig::default();
 
-    if let Some(primary) = doc.get("primary_dataset").and_then(|i| i.as_str()) {
+    if let Some(primary_item) = doc.get("primary_dataset") {
+        let primary = primary_item
+            .as_str()
+            .ok_or_else(|| StepRunnerError::InvalidInput {
+                name: "primary_dataset".to_owned(),
+                message: "primary_dataset must be a string".to_owned(),
+            })?;
+        if !is_valid_step_name(primary) {
+            return Err(StepRunnerError::InvalidInput {
+                name: "primary_dataset".to_owned(),
+                message: format!(
+                    "invalid dataset name `{primary}`: must match `^[a-z][a-z0-9_-]*$`"
+                ),
+            });
+        }
         cfg.primary_dataset = Some(primary.to_owned());
+    }
+
+    if let Some(settings_item) = doc.get("settings") {
+        let json_val = toml_item_to_json(settings_item)?;
+        let Some(map) = json_val.as_object() else {
+            return Err(StepRunnerError::InvalidInput {
+                name: "settings".to_owned(),
+                message: "`[settings]` must be a TOML table".to_owned(),
+            });
+        };
+        cfg.settings = map.clone();
     }
 
     if let Some(access) = doc.get("access").and_then(|i| i.as_table_like())
@@ -368,9 +543,20 @@ pub fn load_manifest_config_from_toml(
 
     if let Some(datasets) = doc.get("datasets").and_then(|i| i.as_array_of_tables()) {
         for table in datasets.iter() {
-            let Some(name) = table.get("name").and_then(|i| i.as_str()) else {
-                continue;
-            };
+            let name = table.get("name").and_then(|i| i.as_str()).ok_or_else(|| {
+                StepRunnerError::InvalidInput {
+                    name: "datasets".to_owned(),
+                    message: "each `[[datasets]]` entry requires a string `name`".to_owned(),
+                }
+            })?;
+            if !is_valid_step_name(name) {
+                return Err(StepRunnerError::InvalidInput {
+                    name: "datasets".to_owned(),
+                    message: format!(
+                        "invalid dataset name `{name}`: must match `^[a-z][a-z0-9_-]*$`"
+                    ),
+                });
+            }
             let schema = table.get("schema").map(toml_item_to_json).transpose()?;
             let key = table
                 .get("key")
@@ -390,72 +576,186 @@ pub fn load_manifest_config_from_toml(
     }
 
     if let Some(rules) = doc.get("field_rules").and_then(|i| i.as_array_of_tables()) {
-        for table in rules.iter() {
-            let dataset = table
-                .get("dataset")
-                .and_then(|i| i.as_str())
-                .map(str::to_owned);
-            let Some(rule_kind) = table.get("rule").and_then(|i| i.as_str()) else {
-                continue;
+        for (idx, table) in rules.iter().enumerate() {
+            let dataset = match table.get("dataset") {
+                None => None,
+                Some(item) => {
+                    let ds = item.as_str().ok_or_else(|| StepRunnerError::InvalidInput {
+                        name: format!("field_rules[{idx}].dataset"),
+                        message: "field rule `dataset` must be a string".to_owned(),
+                    })?;
+                    if !is_valid_step_name(ds) {
+                        return Err(StepRunnerError::InvalidInput {
+                            name: format!("field_rules[{idx}].dataset"),
+                            message: format!("invalid dataset name `{ds}` in field rule"),
+                        });
+                    }
+                    Some(ds.to_owned())
+                }
             };
+            let rule_kind = table.get("rule").and_then(|i| i.as_str()).ok_or_else(|| {
+                StepRunnerError::InvalidInput {
+                    name: format!("field_rules[{idx}].rule"),
+                    message: "field rule requires a string `rule`".to_owned(),
+                }
+            })?;
             match rule_kind {
                 "required" => {
-                    if let Some(field) = table.get("field").and_then(|i| i.as_str()) {
-                        cfg.field_rules.push(RunnerFieldRule::Required {
-                            dataset,
-                            field: field.to_owned(),
-                        });
-                    }
+                    let field = table
+                        .get("field")
+                        .and_then(|i| i.as_str())
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| StepRunnerError::InvalidInput {
+                            name: format!("field_rules[{idx}].field"),
+                            message: "`required` rule requires a non-empty `field`".to_owned(),
+                        })?;
+                    cfg.field_rules.push(RunnerFieldRule::Required {
+                        dataset,
+                        field: field.to_owned(),
+                    });
                 }
                 "filled" => {
-                    if let Some(field) = table.get("field").and_then(|i| i.as_str())
-                        && let Some(at_least) = table.get("at_least").and_then(|i| i.as_integer())
-                        && let Ok(pct) = u8::try_from(at_least)
-                    {
-                        cfg.field_rules.push(RunnerFieldRule::Filled {
-                            dataset,
-                            field: field.to_owned(),
-                            at_least: pct,
-                        });
-                    }
+                    let field = table
+                        .get("field")
+                        .and_then(|i| i.as_str())
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| StepRunnerError::InvalidInput {
+                            name: format!("field_rules[{idx}].field"),
+                            message: "`filled` rule requires a non-empty `field`".to_owned(),
+                        })?;
+                    let at_least = table
+                        .get("at_least")
+                        .and_then(|i| i.as_integer())
+                        .filter(|&v| (1..=100).contains(&v))
+                        .and_then(|v| u8::try_from(v).ok())
+                        .ok_or_else(|| StepRunnerError::InvalidInput {
+                            name: format!("field_rules[{idx}].at_least"),
+                            message: "`filled` rule requires integer `at_least` in 1..=100"
+                                .to_owned(),
+                        })?;
+                    cfg.field_rules.push(RunnerFieldRule::Filled {
+                        dataset,
+                        field: field.to_owned(),
+                        at_least,
+                    });
                 }
                 "format" => {
-                    if let Some(field) = table.get("field").and_then(|i| i.as_str())
-                        && let Some(fmt_raw) = table.get("format").and_then(|i| i.as_str())
-                        && let Some(format) = RunnerRuleFormat::parse(fmt_raw)
-                    {
-                        cfg.field_rules.push(RunnerFieldRule::Format {
-                            dataset,
-                            field: field.to_owned(),
-                            format,
-                        });
-                    }
+                    let field = table
+                        .get("field")
+                        .and_then(|i| i.as_str())
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| StepRunnerError::InvalidInput {
+                            name: format!("field_rules[{idx}].field"),
+                            message: "`format` rule requires a non-empty `field`".to_owned(),
+                        })?;
+                    let fmt_raw =
+                        table
+                            .get("format")
+                            .and_then(|i| i.as_str())
+                            .ok_or_else(|| StepRunnerError::InvalidInput {
+                                name: format!("field_rules[{idx}].format"),
+                                message: "`format` rule requires a string `format`".to_owned(),
+                            })?;
+                    let format = RunnerRuleFormat::parse(fmt_raw).ok_or_else(|| {
+                        StepRunnerError::InvalidInput {
+                            name: format!("field_rules[{idx}].format"),
+                            message: format!("unknown rule format `{fmt_raw}`"),
+                        }
+                    })?;
+                    cfg.field_rules.push(RunnerFieldRule::Format {
+                        dataset,
+                        field: field.to_owned(),
+                        format,
+                    });
                 }
                 "range" => {
-                    if let Some(field) = table.get("field").and_then(|i| i.as_str()) {
-                        let min = table.get("min").and_then(toml_item_as_f64);
-                        let max = table.get("max").and_then(toml_item_as_f64);
-                        cfg.field_rules.push(RunnerFieldRule::Range {
-                            dataset,
-                            field: field.to_owned(),
-                            min,
-                            max,
+                    let field = table
+                        .get("field")
+                        .and_then(|i| i.as_str())
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| StepRunnerError::InvalidInput {
+                            name: format!("field_rules[{idx}].field"),
+                            message: "`range` rule requires a non-empty `field`".to_owned(),
+                        })?;
+                    let min = match table.get("min") {
+                        None => None,
+                        Some(item) => Some(
+                            toml_item_as_f64(item)
+                                .filter(|n| n.is_finite())
+                                .ok_or_else(|| StepRunnerError::InvalidInput {
+                                    name: format!("field_rules[{idx}].min"),
+                                    message: "`range` rule `min` must be a finite number"
+                                        .to_owned(),
+                                })?,
+                        ),
+                    };
+                    let max = match table.get("max") {
+                        None => None,
+                        Some(item) => Some(
+                            toml_item_as_f64(item)
+                                .filter(|n| n.is_finite())
+                                .ok_or_else(|| StepRunnerError::InvalidInput {
+                                    name: format!("field_rules[{idx}].max"),
+                                    message: "`range` rule `max` must be a finite number"
+                                        .to_owned(),
+                                })?,
+                        ),
+                    };
+                    if min.is_none() && max.is_none() {
+                        return Err(StepRunnerError::InvalidInput {
+                            name: format!("field_rules[{idx}]"),
+                            message: "`range` rule requires `min` and/or `max`".to_owned(),
                         });
                     }
+                    cfg.field_rules.push(RunnerFieldRule::Range {
+                        dataset,
+                        field: field.to_owned(),
+                        min,
+                        max,
+                    });
                 }
                 "row_count" => {
-                    let min = table
-                        .get("min")
-                        .and_then(|i| i.as_integer())
-                        .and_then(|v| u64::try_from(v).ok());
-                    let max = table
-                        .get("max")
-                        .and_then(|i| i.as_integer())
-                        .and_then(|v| u64::try_from(v).ok());
+                    let min = match table.get("min") {
+                        None => None,
+                        Some(item) => Some(
+                            item.as_integer()
+                                .and_then(|v| u64::try_from(v).ok())
+                                .ok_or_else(|| StepRunnerError::InvalidInput {
+                                    name: format!("field_rules[{idx}].min"),
+                                    message:
+                                        "`row_count` rule `min` must be a non-negative integer"
+                                            .to_owned(),
+                                })?,
+                        ),
+                    };
+                    let max = match table.get("max") {
+                        None => None,
+                        Some(item) => Some(
+                            item.as_integer()
+                                .and_then(|v| u64::try_from(v).ok())
+                                .ok_or_else(|| StepRunnerError::InvalidInput {
+                                    name: format!("field_rules[{idx}].max"),
+                                    message:
+                                        "`row_count` rule `max` must be a non-negative integer"
+                                            .to_owned(),
+                                })?,
+                        ),
+                    };
+                    if min.is_none() && max.is_none() {
+                        return Err(StepRunnerError::InvalidInput {
+                            name: format!("field_rules[{idx}]"),
+                            message: "`row_count` rule requires `min` and/or `max`".to_owned(),
+                        });
+                    }
                     cfg.field_rules
                         .push(RunnerFieldRule::RowCount { dataset, min, max });
                 }
-                _ => {}
+                other => {
+                    return Err(StepRunnerError::InvalidInput {
+                        name: format!("field_rules[{idx}].rule"),
+                        message: format!("unknown field rule `{other}`"),
+                    });
+                }
             }
         }
     }
@@ -501,7 +801,7 @@ fn toml_value_to_json(val: &toml_edit::Value) -> Result<Value, StepRunnerError> 
             .map(Value::Number)
             .ok_or_else(|| StepRunnerError::InvalidInput {
                 name: CLOUD_MANIFEST_FILE.to_owned(),
-                message: "non-finite float in dataset schema".to_owned(),
+                message: "non-finite float in manifest".to_owned(),
             }),
         toml_edit::Value::Boolean(b) => Ok(Value::Bool(*b.value())),
         toml_edit::Value::Datetime(dt) => Ok(Value::String(dt.value().to_string())),
@@ -522,12 +822,37 @@ fn toml_value_to_json(val: &toml_edit::Value) -> Result<Value, StepRunnerError> 
     }
 }
 
-/// Returns true when an element field needs `PageField::List` (for `take`, `several = list|fail`,
-/// or repeated `item` extraction).
+/// Returns true when a page-level element field (not grouped into `PageField::Rows`) needs
+/// `PageField::List` (for `take` or `several = list|fail`).
 pub fn element_field_needs_list(field: &goodfetch_step_format::ElementField) -> bool {
     field.take.is_some()
         || field
             .item
             .as_ref()
             .is_some_and(|item| matches!(item.several, FieldSeveral::List | FieldSeveral::Fail))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn task_work_counters_record_real_compiles_and_manifest_reads() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let manifest_path = tmp.path().join("goodfetch-cloud.toml");
+        fs::write(&manifest_path, "format = \"1\"\n").expect("write");
+
+        let ((), counters) = scope_run_counters(async {
+            let _ = compile_regex(r"^[0-9]+$").expect("regex");
+            let _ = compile_json_schema("items", &json!({ "type": "object" })).expect("schema");
+            let _ = read_manifest_file(&manifest_path).expect("manifest");
+            record_gateway_or_db_call();
+        })
+        .await;
+
+        assert_eq!(counters.regex_compiles.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.schema_compiles.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.manifest_reads.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.gateway_or_db_calls.load(Ordering::Relaxed), 1);
+    }
 }

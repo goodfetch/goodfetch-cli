@@ -33,10 +33,7 @@ pub fn compile_clean_steps(
                 with: with.clone(),
             }),
             CleanStep::KeepMatch { pattern } => {
-                let re = Regex::new(pattern).map_err(|err| StepRunnerError::RegexCompile {
-                    pattern: pattern.clone(),
-                    message: err.to_string(),
-                })?;
+                let re = crate::compile::compile_regex(pattern)?;
                 regex_compiles += 1;
                 out.push(CompiledCleanStep::KeepMatch { regex: re });
             }
@@ -96,19 +93,16 @@ pub fn apply_clean_pipeline(
             if !n.is_finite() {
                 return None;
             }
-            if n.fract() == 0.0 && n >= (i64::MIN as f64) && n <= (i64::MAX as f64) {
-                // Keep exact JSON float if decimal was present, or integer if exact.
-                Number::from_f64(n).map(Value::Number)
-            } else {
-                Number::from_f64(n).map(Value::Number)
-            }
+            Number::from_f64(n).map(Value::Number)
         }
         FieldType::Integer => {
             let n = parsed_number.or_else(|| parse_decimal_number(&current, DecimalMark::Dot))?;
             if !n.is_finite() || n.fract() != 0.0 {
                 return None;
             }
-            if n < (i64::MIN as f64) || n > (i64::MAX as f64) {
+            // Note: `i64::MAX as f64` rounds up to 2^63, so strictly `< (i64::MAX as f64)` avoids
+            // saturating 9223372036854775808 to `i64::MAX`.
+            if n < (i64::MIN as f64) || n >= (i64::MAX as f64) {
                 return None;
             }
             Some(Value::Number(Number::from(n as i64)))
@@ -133,35 +127,80 @@ fn collapse_spaces(input: &str) -> String {
     out
 }
 
-/// Parses a human-formatted number using `decimal` as its decimal separator, dropping grouping
-/// marks and surrounding currency/unit characters.
+/// Parses the first contiguous human-formatted numeric token using `decimal` as its decimal
+/// separator, ignoring leading currency/label text and stopping at trailing non-numeric text
+/// so distinct numbers in one string are never concatenated.
 pub fn parse_decimal_number(input: &str, decimal: DecimalMark) -> Option<f64> {
-    let dec_char = match decimal {
-        DecimalMark::Dot => '.',
-        DecimalMark::Comma => ',',
+    let (dec_char, group_char) = match decimal {
+        DecimalMark::Dot => ('.', ','),
+        DecimalMark::Comma => (',', '.'),
     };
-    let trimmed = input.trim();
-    if trimmed.is_empty() {
+    let chars: Vec<char> = input.trim().chars().collect();
+    if chars.is_empty() {
         return None;
     }
 
-    let mut normalized = String::with_capacity(trimmed.len());
+    // Locate start of the first numeric token, preserving an immediately preceding sign
+    // (allowing optional currency/whitespace between sign and first digit, e.g. "-$12.50").
+    let mut start = 0usize;
+    let mut negative = false;
+    let mut pending_sign: Option<bool> = None;
+    while start < chars.len() {
+        let ch = chars[start];
+        if ch.is_ascii_digit()
+            || (ch == dec_char && chars.get(start + 1).is_some_and(char::is_ascii_digit))
+        {
+            if let Some(is_neg) = pending_sign {
+                negative = is_neg;
+            }
+            break;
+        }
+        if ch == '-' {
+            pending_sign = Some(true);
+        } else if ch == '+' {
+            pending_sign = Some(false);
+        } else if !ch.is_whitespace() && !is_currency_symbol(ch) {
+            pending_sign = None;
+        }
+        start += 1;
+    }
+
+    if start >= chars.len() {
+        return None;
+    }
+
+    let mut normalized = String::with_capacity(chars.len() - start + 1);
+    if negative {
+        normalized.push('-');
+    }
     let mut seen_digit = false;
     let mut seen_decimal = false;
-    let mut seen_sign = false;
+    let mut i = start;
 
-    for ch in trimmed.chars() {
+    while i < chars.len() {
+        let ch = chars[i];
         if ch.is_ascii_digit() {
             normalized.push(ch);
             seen_digit = true;
-        } else if (ch == '-' || ch == '+') && !seen_digit && !seen_sign {
-            if ch == '-' {
-                normalized.push('-');
-            }
-            seen_sign = true;
+            i += 1;
         } else if ch == dec_char && !seen_decimal {
-            normalized.push('.');
-            seen_decimal = true;
+            // Only treat as decimal separator if followed by a digit (or preceded by digit with trailing).
+            if chars.get(i + 1).is_some_and(char::is_ascii_digit) {
+                normalized.push('.');
+                seen_decimal = true;
+                i += 1;
+            } else {
+                break;
+            }
+        } else if (ch == group_char || ch == '\u{00A0}' || ch == '\u{202F}' || ch == '_')
+            && seen_digit
+            && !seen_decimal
+            && chars.get(i + 1).is_some_and(char::is_ascii_digit)
+        {
+            // Skip thousands separator between digit groups.
+            i += 1;
+        } else {
+            break;
         }
     }
 
@@ -171,8 +210,12 @@ pub fn parse_decimal_number(input: &str, decimal: DecimalMark) -> Option<f64> {
     normalized.parse::<f64>().ok().filter(|n| n.is_finite())
 }
 
+fn is_currency_symbol(ch: char) -> bool {
+    matches!(ch, '$' | '€' | '£' | '¥' | '₹' | '₩')
+}
+
 fn format_clean_number(n: f64) -> String {
-    if n.fract() == 0.0 && n >= (i64::MIN as f64) && n <= (i64::MAX as f64) {
+    if n.fract() == 0.0 && n >= (i64::MIN as f64) && n < (i64::MAX as f64) {
         (n as i64).to_string()
     } else {
         n.to_string()

@@ -2,14 +2,15 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::Parser;
 use goodfetch_step_format::StepListCaps;
 use goodfetch_step_runner::{
-    CompiledStepList, STEP_RUNNER_VERSION, StdioTransport, StepRunInput, StepRunner,
-    StepRunnerError, WebSocketTransport, protocol_product_of,
+    ATTACHED_ENGINE_SUBCOMMAND, CompiledStepList, ENGINE_TOKEN_ENV, ENGINE_URL_ENV,
+    STEP_RUNNER_VERSION, StdioTransport, StepRunInput, StepRunner, StepRunnerError,
+    WebSocketTransport, protocol_product_of,
 };
 use secrecy::SecretString;
 use serde_json::{Map, Value, json};
@@ -33,7 +34,7 @@ struct Args {
     #[arg(long, value_name = "PATH", conflicts_with = "input")]
     input_file: Option<PathBuf>,
 
-    /// Engine WebSocket/HTTP daemon URL (falls back to `GOODFETCH_ENGINE_URL`).
+    /// Engine WebSocket/HTTP daemon URL (falls back to `GOODFETCH_URL`).
     #[arg(long, value_name = "URL")]
     engine_url: Option<String>,
 
@@ -80,6 +81,10 @@ async fn main() -> ExitCode {
 }
 
 async fn run_cli(args: Args) -> Result<String, StepRunnerError> {
+    if let Some(ref storage_dir) = args.storage_dir {
+        ensure_storage_outside_package(&args.package, storage_dir)?;
+    }
+
     let caps = StepListCaps::default();
     let compiled = CompiledStepList::load_package_readonly(&args.package, &caps)?;
 
@@ -104,16 +109,16 @@ async fn run_cli(args: Args) -> Result<String, StepRunnerError> {
         storage_dir: args.storage_dir,
         run_id: args.run_id,
         timeout_ms: args.timeout_ms,
-        simulate_retry_sleep: true,
+        skip_retry_sleep: false,
     };
 
     let engine_url = args
         .engine_url
-        .or_else(|| std::env::var("GOODFETCH_ENGINE_URL").ok())
+        .or_else(|| std::env::var(ENGINE_URL_ENV).ok())
         .filter(|s| !s.trim().is_empty());
     let engine_token = args
         .engine_token
-        .or_else(|| std::env::var("GOODFETCH_TOKEN").ok())
+        .or_else(|| std::env::var(ENGINE_TOKEN_ENV).ok())
         .filter(|s| !s.trim().is_empty())
         .map(SecretString::from);
 
@@ -124,20 +129,92 @@ async fn run_cli(args: Args) -> Result<String, StepRunnerError> {
             WebSocketTransport::connect(&url, engine_token.as_ref(), proto_product).await?;
         StepRunner::execute(&compiled, run_input, &transport).await?
     } else if let Some(bin) = args.engine_bin {
-        let transport = StdioTransport::spawn(&bin, &["stdio"], proto_product).await?;
+        let transport =
+            StdioTransport::spawn(&bin, &[ATTACHED_ENGINE_SUBCOMMAND], proto_product).await?;
         let res = StepRunner::execute(&compiled, run_input, &transport).await;
         transport.shutdown().await;
         res?
     } else {
         return Err(StepRunnerError::InvalidInput {
             name: "engine".to_owned(),
-            message:
-                "provide `--engine-url` (or `GOODFETCH_ENGINE_URL`), `--engine-bin`, or `--dry-run`"
-                    .to_owned(),
+            message: format!(
+                "provide `--engine-url` (or `{ENGINE_URL_ENV}`), `--engine-bin`, or `--dry-run`"
+            ),
         });
     };
 
     serde_json::to_string_pretty(&report).map_err(|err| StepRunnerError::Io(err.to_string()))
+}
+
+/// Ensures `--storage-dir` does not equal or reside inside the read-only `--package` directory
+/// (even when `--storage-dir` does not exist yet on disk).
+fn ensure_storage_outside_package(
+    package_dir: &Path,
+    storage_dir: &Path,
+) -> Result<(), StepRunnerError> {
+    let canonical_pkg = fs::canonicalize(package_dir).map_err(|err| {
+        StepRunnerError::Io(format!(
+            "failed to resolve `--package` `{}`: {err}",
+            package_dir.display()
+        ))
+    })?;
+    let resolved_storage = resolve_path_best_effort(storage_dir)?;
+    if resolved_storage == canonical_pkg || resolved_storage.starts_with(&canonical_pkg) {
+        return Err(StepRunnerError::InvalidInput {
+            name: "storage_dir".to_owned(),
+            message: format!(
+                "`--storage-dir` (`{}`) cannot be inside read-only `--package` (`{}`)",
+                storage_dir.display(),
+                package_dir.display()
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn resolve_path_best_effort(path: &Path) -> Result<PathBuf, StepRunnerError> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|err| StepRunnerError::Io(err.to_string()))?
+            .join(path)
+    };
+    let normalized = normalize_lexical(&abs);
+    if let Ok(canon) = fs::canonicalize(&normalized) {
+        return Ok(canon);
+    }
+    // Canonicalize the nearest existing ancestor and re-append the non-existent suffix.
+    let mut existing = normalized.as_path();
+    let mut tail = Vec::new();
+    while !existing.exists() {
+        if let Some(name) = existing.file_name() {
+            tail.push(name.to_os_string());
+        }
+        match existing.parent() {
+            Some(parent) => existing = parent,
+            None => return Ok(normalized),
+        }
+    }
+    let mut base = fs::canonicalize(existing).unwrap_or_else(|_| existing.to_path_buf());
+    for part in tail.into_iter().rev() {
+        base.push(part);
+    }
+    Ok(base)
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let _ = out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 fn load_inputs_map(args: &Args) -> Result<Map<String, Value>, StepRunnerError> {
