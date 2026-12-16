@@ -1,0 +1,1051 @@
+[
+  {
+    "name": "collie-code-split",
+    "description": "Collie code Recipe with strict 7-key goodfetch-recipe.toml, companion goodfetch-cloud.toml, and input.schema.json",
+    "files": {
+      "goodfetch-recipe.toml": "version = \"0.1\"\nname = \"shop-prices\"\nproduct = \"collie\"\n\n[entry]\nprogram = \"src/main.ts\"\n\n[runtime]\nlanguage = \"node\"\nversion = \"26\"\n",
+      "goodfetch-cloud.toml": "primary_dataset = \"products\"\n\n[run]\nmemory_mib = 1024\nmax_duration_seconds = 600\nrestart = false\nstop_signal = \"SIGTERM\"\noutput_layout = \"files\"\n\n[access]\nsites = [\"shop.example.com\"]\nhanded = [\"SHOP_API_KEY\"]\n\n[[datasets]]\nname = \"products\"\nkey = [\"sku\"]\n\n[datasets.schema]\ntype = \"object\"\nrequired = [\"sku\"]\n\n[datasets.schema.properties.sku]\ntype = \"string\"\n\n[datasets.schema.properties.price]\ntype = \"number\"\n",
+      "input.schema.json": "{\n  \"type\": \"object\",\n  \"properties\": {\n    \"query\": { \"type\": \"string\" }\n  }\n}\n"
+    },
+    "expected": {
+      "valid": true,
+      "madeOf": "code",
+      "product": "collie",
+      "needsEngine": true
+    }
+  },
+  {
+    "name": "foxhound-code-minimal",
+    "description": "Foxhound code Recipe using goodfetch-recipe.toml alone with settings and expose",
+    "files": {
+      "goodfetch-recipe.toml": "version = \"0.1\"\nname = \"catalog-crawl\"\nproduct = \"foxhound\"\n\n[entry]\nprogram = \"main.py\"\n\n[runtime]\nlanguage = \"python\"\nversion = \"3.13\"\n\n[settings.politeness]\ndelay_ms = 500\n\n[expose.\"politeness.delay_ms\"]\nminimum = 100\nmaximum = 5000\n"
+    },
+    "expected": {
+      "valid": true,
+      "madeOf": "code",
+      "product": "foxhound",
+      "needsEngine": true
+    }
+  },
+  {
+    "name": "foxhound-crawl-data",
+    "description": "Foxhound CrawlDeclaration data Recipe with entry.crawl and no runtime",
+    "files": {
+      "goodfetch-recipe.toml": "version = \"0.1\"\nname = \"shop-crawl\"\nproduct = \"foxhound\"\n\n[entry]\ncrawl = \"crawl.json\"\n"
+    },
+    "expected": {
+      "valid": true,
+      "madeOf": "data",
+      "product": "foxhound",
+      "needsEngine": true
+    }
+  },
+  {
+    "name": "step-list-foxhound",
+    "description": "step-list Recipe with goodfetch-cloud.toml alone (format = '1', product = 'foxhound', entry = 'steps.json') + steps.json + input.schema.json",
+    "files": {
+      "goodfetch-cloud.toml": "format = \"1\"\nproduct = \"foxhound\"\nentry = \"steps.json\"\n\n[settings.politeness]\ndelay_ms = 1000\n\n[[datasets]]\nname = \"products\"\n\n[datasets.schema]\ntype = \"object\"\nrequired = [\"sku\"]\n\n[[field_rules]]\nrule = \"required\"\ndataset = \"products\"\nfield = \"sku\"\n\n[[field_rules]]\nrule = \"filled\"\ndataset = \"products\"\nfield = \"price\"\nat_least = 90\n\n[[field_rules]]\nrule = \"format\"\ndataset = \"products\"\nfield = \"price\"\nformat = \"number\"\n\n[[field_rules]]\nrule = \"range\"\ndataset = \"products\"\nfield = \"price\"\nmin = 0\n\n[[field_rules]]\nrule = \"row_count\"\ndataset = \"products\"\nmin = 1\nmax = 10000\n",
+      "steps.json": "{\"format\":\"1\",\"steps\":[]}\n",
+      "input.schema.json": "{\"type\":\"object\"}\n"
+    },
+    "expected": {
+      "valid": true,
+      "madeOf": "data",
+      "product": "foxhound",
+      "needsEngine": true
+    }
+  },
+  {
+    "name": "step-list-collie-action-only",
+    "description": "action-only step-list Recipe declaring product = 'collie' and optional name",
+    "files": {
+      "goodfetch-cloud.toml": "name = \"form-submit\"\nformat = \"1\"\nproduct = \"collie\"\nentry = \"steps.json\"\n",
+      "steps.json": "{\"format\":\"1\",\"steps\":[]}\n"
+    },
+    "expected": {
+      "valid": true,
+      "madeOf": "data",
+      "product": "collie",
+      "needsEngine": true
+    }
+  },
+  {
+    "name": "third-party-code-runtime-main",
+    "description": "Third-party code Recipe (Crawlee) with goodfetch-cloud.toml alone and no product (never launches Collie or Foxhound)",
+    "files": {
+      "goodfetch-cloud.toml": "name = \"crawlee-prices\"\nmain = \"src/main.ts\"\n\n[runtime]\nlanguage = \"node\"\n\n[run]\nstop_signal = \"SIGINT\"\noutput_layout = \"crawlee\"\n\n[access]\nsites = [\"shop.example.com\"]\n\n[[access.storages]]\nmode = \"read-write\"\n\n[access.storages.target]\nkind = \"prefix\"\nprefix = \"offers-*\"\n\n[[inputs]]\nname = \"query\"\nlabel = \"Query\"\ntype = \"text\"\nrequired = true\n"
+    },
+    "expected": {
+      "valid": true,
+      "madeOf": "code",
+      "product": null,
+      "needsEngine": false
+    }
+  },
+  {
+    "name": "third-party-code-command",
+    "description": "Third-party code Recipe using command array and apify_input_schema without product",
+    "files": {
+      "goodfetch-cloud.toml": "name = \"custom-binary\"\ncommand = [\"./scraper\", \"--polite\"]\napify_input_schema = \".actor/input_schema.json\"\n\n[run]\nmemory_mib = 512\nmax_duration_seconds = 300\n"
+    },
+    "expected": {
+      "valid": true,
+      "madeOf": "code",
+      "product": null,
+      "needsEngine": false
+    }
+  },
+  {
+    "name": "third-party-code-with-input-schema",
+    "description": "Third-party Python code Recipe with Datasets, field_rules, and companion input.schema.json",
+    "files": {
+      "goodfetch-cloud.toml": "name = \"playwright-prices\"\nmain = \"main.py\"\n\n[runtime]\nlanguage = \"python\"\nversion = \"3.13\"\n\n[[datasets]]\nname = \"items\"\n\n[[field_rules]]\nrule = \"row_count\"\ndataset = \"items\"\nmin = 1\n",
+      "input.schema.json": "{\n  \"type\": \"object\",\n  \"properties\": {\n    \"url\": { \"type\": \"string\" }\n  }\n}\n"
+    },
+    "expected": {
+      "valid": true,
+      "madeOf": "code",
+      "product": null,
+      "needsEngine": false
+    }
+  },
+  {
+    "name": "recipe-unknown-key",
+    "description": "goodfetch-recipe.toml refuses keys outside its strict 7-key table",
+    "files": {
+      "goodfetch-recipe.toml": "version = \"0.1\"\nname = \"shop-prices\"\nproduct = \"collie\"\nmain = \"src/main.ts\"\n\n[entry]\nprogram = \"src/main.ts\"\n\n[runtime]\nlanguage = \"node\"\nversion = \"26\"\n"
+    },
+    "expected": {
+      "valid": false,
+      "errorFile": "goodfetch-recipe.toml"
+    }
+  },
+  {
+    "name": "recipe-entry-steps-refused",
+    "description": "goodfetch-recipe.toml refuses entry.steps",
+    "files": {
+      "goodfetch-recipe.toml": "version = \"0.1\"\nname = \"price-watch\"\nproduct = \"collie\"\n\n[entry]\nsteps = \"steps.json\"\n"
+    },
+    "expected": {
+      "valid": false,
+      "errorFile": "goodfetch-recipe.toml",
+      "errorPaths": [
+        "entry.steps"
+      ]
+    }
+  },
+  {
+    "name": "recipe-crawl-on-collie",
+    "description": "goodfetch-recipe.toml refuses entry.crawl when product = 'collie'",
+    "files": {
+      "goodfetch-recipe.toml": "version = \"0.1\"\nname = \"shop-crawl\"\nproduct = \"collie\"\n\n[entry]\ncrawl = \"crawl.json\"\n"
+    },
+    "expected": {
+      "valid": false,
+      "errorFile": "goodfetch-recipe.toml",
+      "errorPaths": [
+        "entry.crawl"
+      ]
+    }
+  },
+  {
+    "name": "recipe-program-missing-runtime",
+    "description": "goodfetch-recipe.toml requires [runtime] for entry.program",
+    "files": {
+      "goodfetch-recipe.toml": "version = \"0.1\"\nname = \"shop-prices\"\nproduct = \"collie\"\n\n[entry]\nprogram = \"src/main.ts\"\n"
+    },
+    "expected": {
+      "valid": false,
+      "errorFile": "goodfetch-recipe.toml",
+      "errorPaths": [
+        "runtime"
+      ]
+    }
+  },
+  {
+    "name": "recipe-crawl-with-runtime",
+    "description": "goodfetch-recipe.toml refuses [runtime] for entry.crawl",
+    "files": {
+      "goodfetch-recipe.toml": "version = \"0.1\"\nname = \"shop-crawl\"\nproduct = \"foxhound\"\n\n[entry]\ncrawl = \"crawl.json\"\n\n[runtime]\nlanguage = \"node\"\nversion = \"26\"\n"
+    },
+    "expected": {
+      "valid": false,
+      "errorFile": "goodfetch-recipe.toml",
+      "errorPaths": [
+        "runtime"
+      ]
+    }
+  },
+  {
+    "name": "cloud-dockerfile-key-refused",
+    "description": "goodfetch-cloud.toml has no dockerfile key",
+    "files": {
+      "goodfetch-cloud.toml": "name = \"custom\"\ndockerfile = \"Dockerfile\"\n"
+    },
+    "expected": {
+      "valid": false,
+      "errorFile": "goodfetch-cloud.toml",
+      "schemaRejects": true
+    }
+  },
+  {
+    "name": "cloud-unknown-key-refused",
+    "description": "goodfetch-cloud.toml rejects legacy made_of key",
+    "files": {
+      "goodfetch-cloud.toml": "name = \"crawlee-prices\"\nmade_of = \"code\"\nmain = \"src/main.ts\"\n"
+    },
+    "expected": {
+      "valid": false,
+      "errorFile": "goodfetch-cloud.toml",
+      "schemaRejects": true
+    }
+  },
+  {
+    "name": "cloud-command-and-main-conflict",
+    "description": "goodfetch-cloud.toml refuses command combined with main",
+    "files": {
+      "goodfetch-cloud.toml": "name = \"custom\"\ncommand = [\"node\", \"dist/main.js\"]\nmain = \"dist/main.js\"\n"
+    },
+    "expected": {
+      "valid": false,
+      "errorFile": "goodfetch-cloud.toml",
+      "errorPaths": [
+        "command"
+      ],
+      "schemaRejects": true
+    }
+  },
+  {
+    "name": "cloud-command-and-runtime-conflict",
+    "description": "goodfetch-cloud.toml refuses command combined with runtime",
+    "files": {
+      "goodfetch-cloud.toml": "name = \"custom\"\ncommand = [\"node\", \"dist/main.js\"]\n\n[runtime]\nlanguage = \"node\"\n"
+    },
+    "expected": {
+      "valid": false,
+      "errorFile": "goodfetch-cloud.toml",
+      "errorPaths": [
+        "command"
+      ],
+      "schemaRejects": true
+    }
+  },
+  {
+    "name": "cloud-step-list-with-main",
+    "description": "step-list goodfetch-cloud.toml refuses code main key",
+    "files": {
+      "goodfetch-cloud.toml": "format = \"1\"\nproduct = \"collie\"\nentry = \"steps.json\"\nmain = \"src/main.ts\"\n"
+    },
+    "expected": {
+      "valid": false,
+      "errorFile": "goodfetch-cloud.toml",
+      "errorPaths": [
+        "main"
+      ],
+      "schemaRejects": true
+    }
+  },
+  {
+    "name": "cloud-step-list-with-command",
+    "description": "step-list goodfetch-cloud.toml refuses code command key",
+    "files": {
+      "goodfetch-cloud.toml": "format = \"1\"\nproduct = \"foxhound\"\nentry = \"steps.json\"\ncommand = [\"node\", \"run.js\"]\n"
+    },
+    "expected": {
+      "valid": false,
+      "errorFile": "goodfetch-cloud.toml",
+      "errorPaths": [
+        "command"
+      ],
+      "schemaRejects": true
+    }
+  },
+  {
+    "name": "cloud-step-list-missing-format",
+    "description": "step-list goodfetch-cloud.toml requires format = '1'",
+    "files": {
+      "goodfetch-cloud.toml": "product = \"foxhound\"\nentry = \"steps.json\"\n"
+    },
+    "expected": {
+      "valid": false,
+      "errorFile": "goodfetch-cloud.toml",
+      "errorPaths": [
+        "format"
+      ],
+      "schemaRejects": true
+    }
+  },
+  {
+    "name": "cloud-step-list-missing-product",
+    "description": "step-list goodfetch-cloud.toml requires product = 'collie' | 'foxhound'",
+    "files": {
+      "goodfetch-cloud.toml": "format = \"1\"\nentry = \"steps.json\"\n"
+    },
+    "expected": {
+      "valid": false,
+      "errorFile": "goodfetch-cloud.toml",
+      "errorPaths": [
+        "product"
+      ],
+      "schemaRejects": true
+    }
+  },
+  {
+    "name": "cloud-inputs-and-apify-schema-conflict",
+    "description": "goodfetch-cloud.toml refuses declaring both inputs and apify_input_schema",
+    "files": {
+      "goodfetch-cloud.toml": "name = \"actor\"\napify_input_schema = \".actor/input_schema.json\"\n\n[[inputs]]\nname = \"query\"\nlabel = \"Query\"\ntype = \"text\"\n"
+    },
+    "expected": {
+      "valid": false,
+      "errorFile": "goodfetch-cloud.toml",
+      "errorPaths": [
+        "apify_input_schema"
+      ],
+      "schemaRejects": true
+    }
+  },
+  {
+    "name": "split-duplicate-name",
+    "description": "goodfetch-cloud.toml refuses name when goodfetch-recipe.toml is present",
+    "files": {
+      "goodfetch-recipe.toml": "version = \"0.1\"\nname = \"shop\"\nproduct = \"collie\"\n\n[entry]\nprogram = \"src/main.ts\"\n\n[runtime]\nlanguage = \"node\"\nversion = \"26\"\n",
+      "goodfetch-cloud.toml": "name = \"shop\"\n"
+    },
+    "expected": {
+      "valid": false,
+      "errorFile": "goodfetch-cloud.toml",
+      "errorPaths": [
+        "name"
+      ]
+    }
+  },
+  {
+    "name": "split-duplicate-product",
+    "description": "goodfetch-cloud.toml refuses product when goodfetch-recipe.toml is present",
+    "files": {
+      "goodfetch-recipe.toml": "version = \"0.1\"\nname = \"shop\"\nproduct = \"collie\"\n\n[entry]\nprogram = \"src/main.ts\"\n\n[runtime]\nlanguage = \"node\"\nversion = \"26\"\n",
+      "goodfetch-cloud.toml": "product = \"collie\"\n"
+    },
+    "expected": {
+      "valid": false,
+      "errorFile": "goodfetch-cloud.toml",
+      "errorPaths": [
+        "product"
+      ]
+    }
+  },
+  {
+    "name": "split-duplicate-runtime",
+    "description": "goodfetch-cloud.toml refuses runtime when goodfetch-recipe.toml is present",
+    "files": {
+      "goodfetch-recipe.toml": "version = \"0.1\"\nname = \"shop\"\nproduct = \"collie\"\n\n[entry]\nprogram = \"src/main.ts\"\n\n[runtime]\nlanguage = \"node\"\nversion = \"26\"\n",
+      "goodfetch-cloud.toml": "[runtime]\nlanguage = \"node\"\n"
+    },
+    "expected": {
+      "valid": false,
+      "errorFile": "goodfetch-cloud.toml",
+      "errorPaths": [
+        "runtime"
+      ]
+    }
+  },
+  {
+    "name": "split-duplicate-entry",
+    "description": "goodfetch-cloud.toml refuses entry when goodfetch-recipe.toml is present",
+    "files": {
+      "goodfetch-recipe.toml": "version = \"0.1\"\nname = \"shop\"\nproduct = \"collie\"\n\n[entry]\nprogram = \"src/main.ts\"\n\n[runtime]\nlanguage = \"node\"\nversion = \"26\"\n",
+      "goodfetch-cloud.toml": "format = \"1\"\nproduct = \"collie\"\nentry = \"steps.json\"\n"
+    },
+    "expected": {
+      "valid": false,
+      "errorFile": "goodfetch-cloud.toml",
+      "errorPaths": [
+        "entry",
+        "product"
+      ]
+    }
+  },
+  {
+    "name": "split-duplicate-settings",
+    "description": "goodfetch-cloud.toml refuses settings when goodfetch-recipe.toml is present",
+    "files": {
+      "goodfetch-recipe.toml": "version = \"0.1\"\nname = \"shop\"\nproduct = \"collie\"\n\n[entry]\nprogram = \"src/main.ts\"\n\n[runtime]\nlanguage = \"node\"\nversion = \"26\"\n",
+      "goodfetch-cloud.toml": "[settings]\nfoo = 1\n"
+    },
+    "expected": {
+      "valid": false,
+      "errorFile": "goodfetch-cloud.toml",
+      "errorPaths": [
+        "settings"
+      ]
+    }
+  },
+  {
+    "name": "split-cloud-main-alongside-recipe",
+    "description": "goodfetch-cloud.toml refuses main when goodfetch-recipe.toml is present",
+    "files": {
+      "goodfetch-recipe.toml": "version = \"0.1\"\nname = \"shop\"\nproduct = \"collie\"\n\n[entry]\nprogram = \"src/main.ts\"\n\n[runtime]\nlanguage = \"node\"\nversion = \"26\"\n",
+      "goodfetch-cloud.toml": "main = \"src/main.ts\"\n"
+    },
+    "expected": {
+      "valid": false,
+      "errorFile": "goodfetch-cloud.toml",
+      "errorPaths": [
+        "main"
+      ]
+    }
+  },
+  {
+    "name": "split-cloud-command-alongside-recipe",
+    "description": "goodfetch-cloud.toml refuses command when goodfetch-recipe.toml is present",
+    "files": {
+      "goodfetch-recipe.toml": "version = \"0.1\"\nname = \"shop\"\nproduct = \"collie\"\n\n[entry]\nprogram = \"src/main.ts\"\n\n[runtime]\nlanguage = \"node\"\nversion = \"26\"\n",
+      "goodfetch-cloud.toml": "command = [\"node\", \"src/main.ts\"]\n"
+    },
+    "expected": {
+      "valid": false,
+      "errorFile": "goodfetch-cloud.toml",
+      "errorPaths": [
+        "command"
+      ]
+    }
+  },
+  {
+    "name": "cloud-standalone-missing-name",
+    "description": "standalone code goodfetch-cloud.toml requires name",
+    "files": {
+      "goodfetch-cloud.toml": "main = \"src/main.ts\"\n\n[runtime]\nlanguage = \"node\"\n"
+    },
+    "expected": {
+      "valid": false,
+      "errorFile": "goodfetch-cloud.toml",
+      "errorPaths": [
+        "name"
+      ]
+    }
+  },
+  {
+    "name": "cloud-invalid-toml",
+    "description": "malformed TOML syntax in goodfetch-cloud.toml is rejected",
+    "files": {
+      "goodfetch-cloud.toml": "name = \"shop\"\n[run\nmemory_mib = 512\n"
+    },
+    "expected": {
+      "valid": false,
+      "errorFile": "goodfetch-cloud.toml"
+    }
+  },
+  {
+    "name": "cloud-invalid-input-schema-json",
+    "description": "malformed companion input.schema.json is rejected",
+    "files": {
+      "goodfetch-cloud.toml": "name = \"shop\"\nmain = \"src/main.ts\"\n",
+      "input.schema.json": "not json"
+    },
+    "expected": {
+      "valid": false,
+      "errorFile": "input.schema.json"
+    }
+  },
+  {
+    "name": "code-data-quality-full",
+    "description": "Third-party code Recipe with multiple Datasets, JSON Schema 2020-12 ($defs/$ref, pattern, additionalProperties), primary_dataset, and every field_rules operator and format",
+    "files": {
+      "goodfetch-cloud.toml": "name = \"catalog-quality\"\nmain = \"src/main.ts\"\nprimary_dataset = \"products\"\n\n[runtime]\nlanguage = \"node\"\n\n[[datasets]]\nname = \"products\"\nkey = [\"sku\"]\n\n[datasets.schema]\n\"$schema\" = \"https://json-schema.org/draft/2020-12/schema\"\ntype = \"object\"\nrequired = [\"sku\", \"price\"]\nadditionalProperties = false\n\n[datasets.schema.properties.sku]\ntype = \"string\"\nminLength = 1\npattern = \"^[A-Z0-9-]+$\"\n\n[datasets.schema.properties.price]\n\"$ref\" = \"#/$defs/money\"\n\n[datasets.schema.properties.url]\ntype = \"string\"\n\n[datasets.schema.properties.updated_at]\ntype = \"string\"\n\n[datasets.schema.properties.seller_email]\ntype = \"string\"\n\n[datasets.schema.properties.stock]\ntype = \"integer\"\nminimum = 0\n\n[datasets.schema.\"$defs\".money]\ntype = \"number\"\nminimum = 0\n\n[[datasets]]\nname = \"errors\"\n\n[[field_rules]]\nrule = \"required\"\ndataset = \"products\"\nfield = \"sku\"\n\n[[field_rules]]\nrule = \"filled\"\ndataset = \"products\"\nfield = \"url\"\nat_least = 95\n\n[[field_rules]]\nrule = \"format\"\ndataset = \"products\"\nfield = \"price\"\nformat = \"number\"\n\n[[field_rules]]\nrule = \"format\"\ndataset = \"products\"\nfield = \"stock\"\nformat = \"integer\"\n\n[[field_rules]]\nrule = \"format\"\ndataset = \"products\"\nfield = \"updated_at\"\nformat = \"date\"\n\n[[field_rules]]\nrule = \"format\"\ndataset = \"products\"\nfield = \"url\"\nformat = \"url\"\n\n[[field_rules]]\nrule = \"format\"\ndataset = \"products\"\nfield = \"seller_email\"\nformat = \"email\"\n\n[[field_rules]]\nrule = \"range\"\ndataset = \"products\"\nfield = \"price\"\nmin = 0.01\nmax = 99999.99\n\n[[field_rules]]\nrule = \"row_count\"\ndataset = \"products\"\nmin = 1\nmax = 50000\n\n[[field_rules]]\nrule = \"row_count\"\ndataset = \"errors\"\nmin = 0\nmax = 0\n"
+    },
+    "expected": {
+      "valid": true,
+      "madeOf": "code",
+      "product": null,
+      "needsEngine": false
+    }
+  },
+  {
+    "name": "code-field-rules-implicit-default",
+    "description": "Third-party code Recipe declaring field_rules without [[datasets]] (targets implicit default Dataset)",
+    "files": {
+      "goodfetch-cloud.toml": "name = \"simple-checks\"\nmain = \"main.py\"\n\n[runtime]\nlanguage = \"python\"\n\n[[field_rules]]\nrule = \"required\"\nfield = \"title\"\n\n[[field_rules]]\nrule = \"row_count\"\nmin = 1\n"
+    },
+    "expected": {
+      "valid": true,
+      "madeOf": "code",
+      "product": null,
+      "needsEngine": false
+    }
+  },
+  {
+    "name": "collie-split-with-data-quality",
+    "description": "Collie code Recipe with goodfetch-recipe.toml and companion goodfetch-cloud.toml declaring Dataset schema and field_rules",
+    "files": {
+      "goodfetch-recipe.toml": "version = \"0.1\"\nname = \"shop-offers\"\nproduct = \"collie\"\n\n[entry]\nprogram = \"src/main.ts\"\n\n[runtime]\nlanguage = \"node\"\nversion = \"26\"\n",
+      "goodfetch-cloud.toml": "[[datasets]]\nname = \"offers\"\nkey = [\"id\"]\n\n[datasets.schema]\ntype = \"object\"\nrequired = [\"id\", \"price\"]\n\n[datasets.schema.properties.id]\ntype = \"string\"\n\n[datasets.schema.properties.price]\ntype = \"number\"\nminimum = 0\n\n[[field_rules]]\nrule = \"required\"\ndataset = \"offers\"\nfield = \"id\"\n\n[[field_rules]]\nrule = \"range\"\ndataset = \"offers\"\nfield = \"price\"\nmin = 0\n\n[[field_rules]]\nrule = \"row_count\"\ndataset = \"offers\"\nmin = 1\n"
+    },
+    "expected": {
+      "valid": true,
+      "madeOf": "code",
+      "product": "collie",
+      "needsEngine": true
+    }
+  },
+  {
+    "name": "dataset-schema-wrong-dialect",
+    "description": "Dataset JSON Schema refuses dialects other than JSON Schema 2020-12",
+    "files": {
+      "goodfetch-cloud.toml": "name = \"bad-dialect\"\nmain = \"main.ts\"\n\n[[datasets]]\nname = \"products\"\n\n[datasets.schema]\n\"$schema\" = \"http://json-schema.org/draft-07/schema#\"\ntype = \"object\"\n"
+    },
+    "expected": {
+      "valid": false,
+      "errorFile": "goodfetch-cloud.toml",
+      "errorPaths": [
+        "datasets.0.schema.$schema"
+      ],
+      "schemaRejects": true
+    }
+  },
+  {
+    "name": "dataset-schema-non-object-root",
+    "description": "Dataset JSON Schema root type must be object",
+    "files": {
+      "goodfetch-cloud.toml": "name = \"bad-root-type\"\nmain = \"main.ts\"\n\n[[datasets]]\nname = \"products\"\n\n[datasets.schema]\ntype = \"array\"\n"
+    },
+    "expected": {
+      "valid": false,
+      "errorFile": "goodfetch-cloud.toml",
+      "errorPaths": [
+        "datasets.0.schema.type"
+      ],
+      "schemaRejects": true
+    }
+  },
+  {
+    "name": "dataset-schema-forbidden-id",
+    "description": "Dataset JSON Schema refuses $id",
+    "files": {
+      "goodfetch-cloud.toml": "name = \"bad-id\"\nmain = \"main.ts\"\n\n[[datasets]]\nname = \"products\"\n\n[datasets.schema]\n\"$id\" = \"https://schemas.example/products.json\"\ntype = \"object\"\n"
+    },
+    "expected": {
+      "valid": false,
+      "errorFile": "goodfetch-cloud.toml",
+      "errorPaths": [
+        "datasets.0.schema.$id"
+      ],
+      "schemaRejects": true
+    }
+  },
+  {
+    "name": "dataset-schema-forbidden-legacy-id",
+    "description": "Dataset JSON Schema refuses legacy draft-04 id keyword",
+    "files": {
+      "goodfetch-cloud.toml": "name = \"bad-legacy-id\"\nmain = \"main.ts\"\n\n[[datasets]]\nname = \"products\"\n\n[datasets.schema]\nid = \"https://schemas.example/products.json\"\ntype = \"object\"\n"
+    },
+    "expected": {
+      "valid": false,
+      "errorFile": "goodfetch-cloud.toml",
+      "errorPaths": [
+        "datasets.0.schema.id"
+      ],
+      "schemaRejects": true
+    }
+  },
+  {
+    "name": "dataset-schema-forbidden-dynamic-ref",
+    "description": "Dataset JSON Schema refuses $dynamicRef",
+    "files": {
+      "goodfetch-cloud.toml": "name = \"bad-dynamic-ref\"\nmain = \"main.ts\"\n\n[[datasets]]\nname = \"products\"\n\n[datasets.schema]\ntype = \"object\"\n\n[datasets.schema.properties.next]\n\"$dynamicRef\" = \"#node\"\n"
+    },
+    "expected": {
+      "valid": false,
+      "errorFile": "goodfetch-cloud.toml",
+      "errorPaths": [
+        "datasets.0.schema.properties.next.$dynamicRef"
+      ]
+    }
+  },
+  {
+    "name": "dataset-schema-external-ref",
+    "description": "Dataset JSON Schema refuses external $ref URLs (schemas are never fetched)",
+    "files": {
+      "goodfetch-cloud.toml": "name = \"bad-ext-ref\"\nmain = \"main.ts\"\n\n[[datasets]]\nname = \"products\"\n\n[datasets.schema]\ntype = \"object\"\n\n[datasets.schema.properties.price]\n\"$ref\" = \"https://schemas.example/price.json\"\n"
+    },
+    "expected": {
+      "valid": false,
+      "errorFile": "goodfetch-cloud.toml",
+      "errorPaths": [
+        "datasets.0.schema.properties.price.$ref"
+      ]
+    }
+  },
+  {
+    "name": "dataset-schema-unresolved-local-ref",
+    "description": "Dataset JSON Schema refuses dangling local $ref pointers",
+    "files": {
+      "goodfetch-cloud.toml": "name = \"bad-local-ref\"\nmain = \"main.ts\"\n\n[[datasets]]\nname = \"products\"\n\n[datasets.schema]\ntype = \"object\"\n\n[datasets.schema.properties.price]\n\"$ref\" = \"#/$defs/missing\"\n"
+    },
+    "expected": {
+      "valid": false,
+      "errorFile": "goodfetch-cloud.toml",
+      "errorPaths": [
+        "datasets.0.schema.properties.price.$ref"
+      ]
+    }
+  },
+  {
+    "name": "dataset-schema-invalid-properties-shape",
+    "description": "Dataset JSON Schema rejects non-object properties keyword",
+    "files": {
+      "goodfetch-cloud.toml": "name = \"bad-props\"\nmain = \"main.ts\"\n\n[[datasets]]\nname = \"products\"\n\n[datasets.schema]\ntype = \"object\"\nproperties = \"not-an-object\"\n"
+    },
+    "expected": {
+      "valid": false,
+      "errorFile": "goodfetch-cloud.toml",
+      "errorPaths": [
+        "datasets.0.schema.properties"
+      ],
+      "schemaRejects": true
+    }
+  },
+  {
+    "name": "dataset-schema-invalid-property-type",
+    "description": "Dataset JSON Schema rejects unknown JSON Schema primitive types in subschemas",
+    "files": {
+      "goodfetch-cloud.toml": "name = \"bad-prop-type\"\nmain = \"main.ts\"\n\n[[datasets]]\nname = \"products\"\n\n[datasets.schema]\ntype = \"object\"\n\n[datasets.schema.properties.price]\ntype = \"decimal\"\n"
+    },
+    "expected": {
+      "valid": false,
+      "errorFile": "goodfetch-cloud.toml",
+      "errorPaths": [
+        "datasets.0.schema.properties.price.type"
+      ]
+    }
+  },
+  {
+    "name": "dataset-schema-invalid-regex-pattern",
+    "description": "Dataset JSON Schema rejects uncompilable regex patterns",
+    "files": {
+      "goodfetch-cloud.toml": "name = \"bad-pattern\"\nmain = \"main.ts\"\n\n[[datasets]]\nname = \"products\"\n\n[datasets.schema]\ntype = \"object\"\n\n[datasets.schema.properties.sku]\ntype = \"string\"\npattern = \"[unclosed\"\n"
+    },
+    "expected": {
+      "valid": false,
+      "errorFile": "goodfetch-cloud.toml",
+      "errorPaths": [
+        "datasets.0.schema.properties.sku.pattern"
+      ]
+    }
+  },
+  {
+    "name": "dataset-schema-invalid-unicode-regex",
+    "description": "Dataset JSON Schema rejects regex patterns invalid in JSON Schema 2020-12 Unicode ('u') mode",
+    "files": {
+      "goodfetch-cloud.toml": "name = \"bad-unicode-pattern\"\nmain = \"main.ts\"\n\n[[datasets]]\nname = \"products\"\n\n[datasets.schema]\ntype = \"object\"\n\n[datasets.schema.properties.sku]\ntype = \"string\"\npattern = \"\\\\a\"\n"
+    },
+    "expected": {
+      "valid": false,
+      "errorFile": "goodfetch-cloud.toml",
+      "errorPaths": [
+        "datasets.0.schema.properties.sku.pattern"
+      ]
+    }
+  },
+  {
+    "name": "dataset-schema-non-finite-number",
+    "description": "Dataset JSON Schema rejects non-finite TOML floats such as inf",
+    "files": {
+      "goodfetch-cloud.toml": "name = \"bad-inf\"\nmain = \"main.ts\"\n\n[[datasets]]\nname = \"products\"\n\n[datasets.schema]\ntype = \"object\"\n\n[datasets.schema.properties.price]\ntype = \"number\"\nminimum = inf\n"
+    },
+    "expected": {
+      "valid": false,
+      "errorFile": "goodfetch-cloud.toml",
+      "errorPaths": [
+        "datasets.0.schema.properties.price.minimum"
+      ]
+    }
+  },
+  {
+    "name": "dataset-schema-negative-min-length",
+    "description": "Dataset JSON Schema rejects negative non-negative-integer keywords like minLength",
+    "files": {
+      "goodfetch-cloud.toml": "name = \"bad-min-length\"\nmain = \"main.ts\"\n\n[[datasets]]\nname = \"products\"\n\n[datasets.schema]\ntype = \"object\"\n\n[datasets.schema.properties.sku]\ntype = \"string\"\nminLength = -1\n"
+    },
+    "expected": {
+      "valid": false,
+      "errorFile": "goodfetch-cloud.toml",
+      "errorPaths": [
+        "datasets.0.schema.properties.sku.minLength"
+      ]
+    }
+  },
+  {
+    "name": "dataset-schema-duplicate-required",
+    "description": "Dataset JSON Schema rejects duplicate entries in required",
+    "files": {
+      "goodfetch-cloud.toml": "name = \"dup-required\"\nmain = \"main.ts\"\n\n[[datasets]]\nname = \"products\"\n\n[datasets.schema]\ntype = \"object\"\nrequired = [\"sku\", \"sku\"]\n"
+    },
+    "expected": {
+      "valid": false,
+      "errorFile": "goodfetch-cloud.toml",
+      "errorPaths": [
+        "datasets.0.schema.required"
+      ],
+      "schemaRejects": true
+    }
+  },
+  {
+    "name": "dataset-key-not-required",
+    "description": "Dataset key fields must be listed in schema.required",
+    "files": {
+      "goodfetch-cloud.toml": "name = \"key-not-req\"\nmain = \"main.ts\"\n\n[[datasets]]\nname = \"products\"\nkey = [\"price\"]\n\n[datasets.schema]\ntype = \"object\"\nrequired = [\"sku\"]\n"
+    },
+    "expected": {
+      "valid": false,
+      "errorFile": "goodfetch-cloud.toml",
+      "errorPaths": [
+        "datasets.0.key.0"
+      ]
+    }
+  },
+  {
+    "name": "dataset-key-duplicate",
+    "description": "Dataset key must not repeat the same field name",
+    "files": {
+      "goodfetch-cloud.toml": "name = \"key-dup\"\nmain = \"main.ts\"\n\n[[datasets]]\nname = \"products\"\nkey = [\"sku\", \"sku\"]\n\n[datasets.schema]\ntype = \"object\"\nrequired = [\"sku\"]\n"
+    },
+    "expected": {
+      "valid": false,
+      "errorFile": "goodfetch-cloud.toml",
+      "errorPaths": [
+        "datasets.0.key.1"
+      ],
+      "schemaRejects": true
+    }
+  },
+  {
+    "name": "dataset-duplicate-name",
+    "description": "Each declared Dataset name must be unique",
+    "files": {
+      "goodfetch-cloud.toml": "name = \"dup-dataset\"\nmain = \"main.ts\"\nprimary_dataset = \"products\"\n\n[[datasets]]\nname = \"products\"\n\n[[datasets]]\nname = \"products\"\n"
+    },
+    "expected": {
+      "valid": false,
+      "errorFile": "goodfetch-cloud.toml",
+      "errorPaths": [
+        "datasets.1.name"
+      ]
+    }
+  },
+  {
+    "name": "primary-dataset-unknown",
+    "description": "primary_dataset must reference a declared Dataset",
+    "files": {
+      "goodfetch-cloud.toml": "name = \"unknown-primary\"\nmain = \"main.ts\"\nprimary_dataset = \"ghost\"\n\n[[datasets]]\nname = \"products\"\n"
+    },
+    "expected": {
+      "valid": false,
+      "errorFile": "goodfetch-cloud.toml",
+      "errorPaths": [
+        "primary_dataset"
+      ]
+    }
+  },
+  {
+    "name": "primary-dataset-without-datasets",
+    "description": "primary_dataset cannot be set when no Datasets are declared",
+    "files": {
+      "goodfetch-cloud.toml": "name = \"primary-no-ds\"\nmain = \"main.ts\"\nprimary_dataset = \"products\"\n"
+    },
+    "expected": {
+      "valid": false,
+      "errorFile": "goodfetch-cloud.toml",
+      "errorPaths": [
+        "primary_dataset"
+      ],
+      "schemaRejects": true
+    }
+  },
+  {
+    "name": "primary-dataset-missing-with-multiple",
+    "description": "primary_dataset is required when multiple Datasets are declared",
+    "files": {
+      "goodfetch-cloud.toml": "name = \"missing-primary\"\nmain = \"main.ts\"\n\n[[datasets]]\nname = \"products\"\n\n[[datasets]]\nname = \"reviews\"\n"
+    },
+    "expected": {
+      "valid": false,
+      "errorFile": "goodfetch-cloud.toml",
+      "errorPaths": [
+        "primary_dataset"
+      ],
+      "schemaRejects": true
+    }
+  },
+  {
+    "name": "field-rule-unknown-dataset",
+    "description": "field_rules[*].dataset must reference a declared Dataset",
+    "files": {
+      "goodfetch-cloud.toml": "name = \"unknown-rule-ds\"\nmain = \"main.ts\"\n\n[[datasets]]\nname = \"products\"\n\n[[field_rules]]\nrule = \"required\"\ndataset = \"ghost\"\nfield = \"sku\"\n"
+    },
+    "expected": {
+      "valid": false,
+      "errorFile": "goodfetch-cloud.toml",
+      "errorPaths": [
+        "field_rules.0.dataset"
+      ]
+    }
+  },
+  {
+    "name": "field-rule-dataset-without-datasets",
+    "description": "field_rules[*].dataset is refused when no [[datasets]] are declared",
+    "files": {
+      "goodfetch-cloud.toml": "name = \"rule-ds-no-ds\"\nmain = \"main.ts\"\n\n[[field_rules]]\nrule = \"row_count\"\ndataset = \"products\"\nmin = 1\n"
+    },
+    "expected": {
+      "valid": false,
+      "errorFile": "goodfetch-cloud.toml",
+      "errorPaths": [
+        "field_rules.0.dataset"
+      ],
+      "schemaRejects": true
+    }
+  },
+  {
+    "name": "field-rule-rows-per-page-refused",
+    "description": "Builder page-scoped 'rows per page' rule is refused in goodfetch-cloud.toml (use row_count)",
+    "files": {
+      "goodfetch-cloud.toml": "name = \"bad-rows-per-page\"\nmain = \"main.ts\"\n\n[[field_rules]]\nrule = \"rows per page\"\nmin = 1\n"
+    },
+    "expected": {
+      "valid": false,
+      "errorFile": "goodfetch-cloud.toml",
+      "errorPaths": [
+        "field_rules.0.rule"
+      ],
+      "schemaRejects": true
+    }
+  },
+  {
+    "name": "field-rule-unknown-operator",
+    "description": "Unknown field_rules operators are rejected",
+    "files": {
+      "goodfetch-cloud.toml": "name = \"bad-op\"\nmain = \"main.ts\"\n\n[[field_rules]]\nrule = \"unique\"\nfield = \"sku\"\n"
+    },
+    "expected": {
+      "valid": false,
+      "errorFile": "goodfetch-cloud.toml",
+      "errorPaths": [
+        "field_rules.0.rule"
+      ],
+      "schemaRejects": true
+    }
+  },
+  {
+    "name": "field-rule-invalid-format",
+    "description": "format rule only accepts number, integer, date, url, and email",
+    "files": {
+      "goodfetch-cloud.toml": "name = \"bad-format\"\nmain = \"main.ts\"\n\n[[field_rules]]\nrule = \"format\"\nfield = \"phone\"\nformat = \"phone\"\n"
+    },
+    "expected": {
+      "valid": false,
+      "errorFile": "goodfetch-cloud.toml",
+      "errorPaths": [
+        "field_rules.0.format"
+      ],
+      "schemaRejects": true
+    }
+  },
+  {
+    "name": "field-rule-row-count-with-field",
+    "description": "row_count rule is Dataset-scoped and rejects unexpected field key",
+    "files": {
+      "goodfetch-cloud.toml": "name = \"bad-row-count-field\"\nmain = \"main.ts\"\n\n[[field_rules]]\nrule = \"row_count\"\nfield = \"sku\"\nmin = 1\n"
+    },
+    "expected": {
+      "valid": false,
+      "errorFile": "goodfetch-cloud.toml",
+      "schemaRejects": true
+    }
+  },
+  {
+    "name": "field-rule-filled-zero",
+    "description": "filled at_least must be at least 1%",
+    "files": {
+      "goodfetch-cloud.toml": "name = \"filled-zero\"\nmain = \"main.ts\"\n\n[[field_rules]]\nrule = \"filled\"\nfield = \"price\"\nat_least = 0\n"
+    },
+    "expected": {
+      "valid": false,
+      "errorFile": "goodfetch-cloud.toml",
+      "errorPaths": [
+        "field_rules.0.at_least"
+      ],
+      "schemaRejects": true
+    }
+  },
+  {
+    "name": "field-rule-filled-negative",
+    "description": "filled at_least rejects negative percentages",
+    "files": {
+      "goodfetch-cloud.toml": "name = \"filled-neg\"\nmain = \"main.ts\"\n\n[[field_rules]]\nrule = \"filled\"\nfield = \"price\"\nat_least = -5\n"
+    },
+    "expected": {
+      "valid": false,
+      "errorFile": "goodfetch-cloud.toml",
+      "errorPaths": [
+        "field_rules.0.at_least"
+      ],
+      "schemaRejects": true
+    }
+  },
+  {
+    "name": "field-rule-filled-over-100",
+    "description": "filled at_least rejects percentages above 100",
+    "files": {
+      "goodfetch-cloud.toml": "name = \"filled-101\"\nmain = \"main.ts\"\n\n[[field_rules]]\nrule = \"filled\"\nfield = \"price\"\nat_least = 101\n"
+    },
+    "expected": {
+      "valid": false,
+      "errorFile": "goodfetch-cloud.toml",
+      "errorPaths": [
+        "field_rules.0.at_least"
+      ],
+      "schemaRejects": true
+    }
+  },
+  {
+    "name": "field-rule-filled-fractional",
+    "description": "filled at_least must be an integer percentage",
+    "files": {
+      "goodfetch-cloud.toml": "name = \"filled-float\"\nmain = \"main.ts\"\n\n[[field_rules]]\nrule = \"filled\"\nfield = \"price\"\nat_least = 50.5\n"
+    },
+    "expected": {
+      "valid": false,
+      "errorFile": "goodfetch-cloud.toml",
+      "errorPaths": [
+        "field_rules.0.at_least"
+      ],
+      "schemaRejects": true
+    }
+  },
+  {
+    "name": "field-rule-range-missing-bounds",
+    "description": "range rule requires min, max, or both",
+    "files": {
+      "goodfetch-cloud.toml": "name = \"range-unbounded\"\nmain = \"main.ts\"\n\n[[field_rules]]\nrule = \"range\"\nfield = \"price\"\n"
+    },
+    "expected": {
+      "valid": false,
+      "errorFile": "goodfetch-cloud.toml",
+      "schemaRejects": true
+    }
+  },
+  {
+    "name": "field-rule-range-min-gt-max",
+    "description": "range rule rejects min > max",
+    "files": {
+      "goodfetch-cloud.toml": "name = \"range-inverted\"\nmain = \"main.ts\"\n\n[[field_rules]]\nrule = \"range\"\nfield = \"price\"\nmin = 100\nmax = 10\n"
+    },
+    "expected": {
+      "valid": false,
+      "errorFile": "goodfetch-cloud.toml",
+      "errorPaths": [
+        "field_rules.0.min"
+      ]
+    }
+  },
+  {
+    "name": "field-rule-range-non-finite-inf",
+    "description": "range rule rejects non-finite TOML inf bound",
+    "files": {
+      "goodfetch-cloud.toml": "name = \"range-inf\"\nmain = \"main.ts\"\n\n[[field_rules]]\nrule = \"range\"\nfield = \"price\"\nmin = inf\n"
+    },
+    "expected": {
+      "valid": false,
+      "errorFile": "goodfetch-cloud.toml",
+      "errorPaths": [
+        "field_rules.0.min"
+      ]
+    }
+  },
+  {
+    "name": "field-rule-range-non-finite-nan",
+    "description": "range rule rejects non-finite TOML nan bound",
+    "files": {
+      "goodfetch-cloud.toml": "name = \"range-nan\"\nmain = \"main.ts\"\n\n[[field_rules]]\nrule = \"range\"\nfield = \"price\"\nmax = nan\n"
+    },
+    "expected": {
+      "valid": false,
+      "errorFile": "goodfetch-cloud.toml",
+      "errorPaths": [
+        "field_rules.0.max"
+      ]
+    }
+  },
+  {
+    "name": "field-rule-row-count-missing-bounds",
+    "description": "row_count rule requires min, max, or both",
+    "files": {
+      "goodfetch-cloud.toml": "name = \"rc-unbounded\"\nmain = \"main.ts\"\n\n[[field_rules]]\nrule = \"row_count\"\n"
+    },
+    "expected": {
+      "valid": false,
+      "errorFile": "goodfetch-cloud.toml",
+      "schemaRejects": true
+    }
+  },
+  {
+    "name": "field-rule-row-count-negative-min",
+    "description": "row_count rejects negative min",
+    "files": {
+      "goodfetch-cloud.toml": "name = \"rc-neg-min\"\nmain = \"main.ts\"\n\n[[field_rules]]\nrule = \"row_count\"\nmin = -1\n"
+    },
+    "expected": {
+      "valid": false,
+      "errorFile": "goodfetch-cloud.toml",
+      "errorPaths": [
+        "field_rules.0.min"
+      ],
+      "schemaRejects": true
+    }
+  },
+  {
+    "name": "field-rule-row-count-negative-max",
+    "description": "row_count rejects negative max",
+    "files": {
+      "goodfetch-cloud.toml": "name = \"rc-neg-max\"\nmain = \"main.ts\"\n\n[[field_rules]]\nrule = \"row_count\"\nmax = -5\n"
+    },
+    "expected": {
+      "valid": false,
+      "errorFile": "goodfetch-cloud.toml",
+      "errorPaths": [
+        "field_rules.0.max"
+      ],
+      "schemaRejects": true
+    }
+  },
+  {
+    "name": "field-rule-row-count-min-gt-max",
+    "description": "row_count rejects min > max",
+    "files": {
+      "goodfetch-cloud.toml": "name = \"rc-inverted\"\nmain = \"main.ts\"\n\n[[field_rules]]\nrule = \"row_count\"\nmin = 20\nmax = 10\n"
+    },
+    "expected": {
+      "valid": false,
+      "errorFile": "goodfetch-cloud.toml",
+      "errorPaths": [
+        "field_rules.0.min"
+      ]
+    }
+  },
+  {
+    "name": "field-rule-row-count-fractional",
+    "description": "row_count rejects fractional bounds",
+    "files": {
+      "goodfetch-cloud.toml": "name = \"rc-float\"\nmain = \"main.ts\"\n\n[[field_rules]]\nrule = \"row_count\"\nmin = 1.5\n"
+    },
+    "expected": {
+      "valid": false,
+      "errorFile": "goodfetch-cloud.toml",
+      "errorPaths": [
+        "field_rules.0.min"
+      ],
+      "schemaRejects": true
+    }
+  }
+]
