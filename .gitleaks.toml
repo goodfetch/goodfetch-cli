@@ -1,0 +1,8 @@
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Exclude Cargo build output directory when scanning the working tree with --no-git."
+paths = [
+    '''(^|/)target/''',
+]

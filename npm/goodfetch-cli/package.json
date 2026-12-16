@@ -1,0 +1,31 @@
+{
+  "name": "@goodfetch/cli",
+  "version": "0.1.0",
+  "description": "Thin launcher for the standalone Rust Goodfetch CLI",
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "homepage": "https://goodfetch.dev",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/goodfetch/goodfetch-cli.git",
+    "directory": "npm/goodfetch-cli"
+  },
+  "bin": {
+    "goodfetch": "./bin/goodfetch.js"
+  },
+  "files": [
+    "bin/",
+    "lib/",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  }
+}

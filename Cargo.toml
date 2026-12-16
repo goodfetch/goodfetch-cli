@@ -1,0 +1,64 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/goodfetch-core",
+    "crates/goodfetch-vault",
+    "crates/goodfetch-telemetry",
+    "crates/goodfetch-cloud-client",
+    "crates/goodfetch-local",
+    "crates/goodfetch-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/goodfetch/goodfetch-cli"
+homepage = "https://goodfetch.dev"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+
+[workspace.dependencies]
+goodfetch-core = { path = "crates/goodfetch-core" }
+goodfetch-vault = { path = "crates/goodfetch-vault" }
+goodfetch-telemetry = { path = "crates/goodfetch-telemetry" }
+goodfetch-cloud-client = { path = "crates/goodfetch-cloud-client" }
+goodfetch-local = { path = "crates/goodfetch-local" }
+
+aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "alloc", "zeroize"] }
+# Use age 0.13.0 (takes p256 0.14 + x25519-dalek 3 / curve25519-dalek 5.1, avoiding RUSTSEC-2026-0387 and RUSTSEC-2026-0620).
+age = { version = "0.13.0", default-features = false, features = ["armor", "legacy"] }
+apple-native-keyring-store = { version = "1.0.2", default-features = false, features = ["keychain"] }
+base64 = "0.23.1"
+clap = { version = "4.6.7", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
+getrandom = { version = "0.4.4", default-features = false }
+keyring-core = { version = "1.0.1", default-features = false }
+miniz_oxide = "0.9.1"
+reqwest = { version = "0.13.5", default-features = false, features = ["http2", "json", "rustls"] }
+secrecy = "0.10.3"
+security-framework = { version = "3.7.0", default-features = false }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+tar = { version = "0.4.47", default-features = false }
+tempfile = "3.27.0"
+thiserror = "2.0.21"
+time = { version = "0.3.55", default-features = false, features = ["std", "formatting", "parsing", "serde-well-known"] }
+tokio = { version = "1.54.1", default-features = false }
+unicode-normalization = "0.1.26"
+uuid = { version = "1.29.3", features = ["v4"] }
+windows-native-keyring-store = { version = "1.1.0", default-features = false }
+zbus-secret-service-keyring-store = { version = "1.0.1", default-features = false, features = ["rt-tokio-crypto-rust"] }
+zeroize = { version = "1.9.2", features = ["derive"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

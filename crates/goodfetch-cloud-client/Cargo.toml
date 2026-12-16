@@ -1,0 +1,18 @@
+[package]
+name = "goodfetch-cloud-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+description = "Goodfetch Cloud authentication, secrets, registry, and API commands."
+
+[dependencies]
+clap.workspace = true
+goodfetch-core.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

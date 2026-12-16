@@ -1,0 +1,220 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build (for example v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build (${{ matrix.asset }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+            asset: goodfetch-macos-arm64.tar.gz
+            binary: goodfetch
+            archive_kind: tar.gz
+          - os: macos-15
+            target: x86_64-apple-darwin
+            asset: goodfetch-macos-x64.tar.gz
+            binary: goodfetch
+            archive_kind: tar.gz
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            asset: goodfetch-linux-x64.tar.gz
+            binary: goodfetch
+            archive_kind: tar.gz
+            musl: true
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            asset: goodfetch-linux-arm64.tar.gz
+            binary: goodfetch
+            archive_kind: tar.gz
+            musl: true
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset: goodfetch-windows-x64.zip
+            binary: goodfetch.exe
+            archive_kind: zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+      - name: Install musl build tools
+        if: ${{ matrix.musl }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools cmake
+      - name: Build release binary
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+        run: cargo build --release --locked --target ${{ matrix.target }} --bin goodfetch
+      - name: Package flat tar.gz archive (binary at archive root)
+        if: ${{ matrix.archive_kind == 'tar.gz' }}
+        shell: bash
+        run: |
+          mkdir -p dist
+          tar -C "target/${{ matrix.target }}/release" -czf "dist/${{ matrix.asset }}" "${{ matrix.binary }}"
+          entries="$(tar -tzf "dist/${{ matrix.asset }}")"
+          test "$entries" = "${{ matrix.binary }}"
+      - name: Package flat zip archive (binary at archive root)
+        if: ${{ matrix.archive_kind == 'zip' }}
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          Compress-Archive -Path "target/${{ matrix.target }}/release/${{ matrix.binary }}" -DestinationPath "dist/${{ matrix.asset }}" -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: asset-${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
+          if-no-files-found: error
+
+  release:
+    name: release
+    needs: [build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Resolve release tag
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Add installers, generate SHA256SUMS.txt, and render Homebrew formula
+        run: |
+          cp installers/install.sh release-assets/install.sh
+          cp installers/install.ps1 release-assets/install.ps1
+          (
+            cd release-assets
+            sha256sum \
+              goodfetch-macos-arm64.tar.gz \
+              goodfetch-macos-x64.tar.gz \
+              goodfetch-linux-x64.tar.gz \
+              goodfetch-linux-arm64.tar.gz \
+              goodfetch-windows-x64.zip \
+              install.sh \
+              install.ps1 \
+              > SHA256SUMS.txt
+          )
+          node packaging/homebrew/render-formula.mjs \
+            --version "${{ steps.meta.outputs.version }}" \
+            --checksums release-assets/SHA256SUMS.txt \
+            --output release-assets/goodfetch.rb
+          ruby -c release-assets/goodfetch.rb
+      - uses: actions/upload-artifact@v4
+        with:
+          name: homebrew-formula
+          path: release-assets/goodfetch.rb
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view "${{ steps.meta.outputs.tag }}" >/dev/null 2>&1; then
+            gh release upload "${{ steps.meta.outputs.tag }}" release-assets/* --clobber
+          else
+            gh release create "${{ steps.meta.outputs.tag }}" release-assets/* \
+              --title "Goodfetch CLI ${{ steps.meta.outputs.tag }}" \
+              --generate-notes
+          fi
+
+  publish-npm:
+    name: publish-npm
+    needs: [release]
+    runs-on: ubuntu-24.04
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+      - name: Sync @goodfetch/cli version and verify tests
+        working-directory: npm/goodfetch-cli
+        run: |
+          npm version "${{ needs.release.outputs.version }}" --no-git-tag-version --allow-same-version
+          npm test
+      - name: Publish @goodfetch/cli via npm OIDC Trusted Publishing
+        working-directory: npm/goodfetch-cli
+        run: npm publish --provenance --access public
+
+  update-homebrew-tap:
+    name: update-homebrew-tap
+    needs: [release]
+    if: ${{ secrets.HOMEBREW_TAP_TOKEN != '' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: homebrew-formula
+          path: formula
+      - uses: actions/checkout@v4
+        with:
+          repository: goodfetch/homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: tap
+      - name: Open pull request updating Formula/goodfetch.rb
+        working-directory: tap
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          RELEASE_TAG: ${{ needs.release.outputs.tag }}
+        run: |
+          mkdir -p Formula
+          cp ../formula/goodfetch.rb Formula/goodfetch.rb
+          if git diff --quiet Formula/goodfetch.rb; then
+            echo "Formula/goodfetch.rb already up to date."
+            exit 0
+          fi
+          branch="bump-goodfetch-${RELEASE_TAG}"
+          git config user.name "goodfetch-release-bot"
+          git config user.email "release-bot@goodfetch.dev"
+          git checkout -B "$branch"
+          git add Formula/goodfetch.rb
+          git commit -m "goodfetch ${RELEASE_TAG}"
+          git push -u origin "$branch" --force
+          gh pr create \
+            --repo goodfetch/homebrew-tap \
+            --base main \
+            --head "$branch" \
+            --title "goodfetch ${RELEASE_TAG}" \
+            --body "Automated Homebrew formula update for goodfetch ${RELEASE_TAG}." \
+            || true
