@@ -1,0 +1,42 @@
+[package]
+name = "goodfetch-step-runner"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+description = "Strict native-ops step-list executor for Goodfetch step-list Recipes over goodfetch-protocol."
+
+[features]
+test-support = []
+
+[dependencies]
+base64.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+goodfetch-protocol = { git = "https://github.com/goodfetch/goodfetch", rev = "82ab3cfa730abddd4594e7d4d7d6bcb3c24b8b4e" }
+goodfetch-step-format.workspace = true
+jsonschema.workspace = true
+regex.workspace = true
+secrecy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+tokio-tungstenite.workspace = true
+toml_edit.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+goodfetch-step-runner = { path = ".", features = ["test-support"] }
+tempfile.workspace = true
+
+[[bin]]
+name = "goodfetch-step-runner"
+path = "src/bin/goodfetch-step-runner.rs"
+
+[lints]
+workspace = true

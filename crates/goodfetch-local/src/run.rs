@@ -41,7 +41,7 @@ use crate::secrets::{
 };
 use crate::step_list::{
     STEPS_ENTRY_FILE, StepListDriftFailure, StepListError, StepListRunContext,
-    check_raw_format_major, is_step_list, run_step_list,
+    check_raw_format_major, is_step_list, run_step_list, validate_step_list,
 };
 use crate::storage::{CRAWLEE_METADATA_FILE, prepare_storage as storage_prepare_storage};
 
@@ -703,7 +703,6 @@ pub async fn execute_run_with_controls(
         .unwrap_or_default();
     let resolved_secrets = resolve_secrets(&declared_secrets, parent_env, &secret_opts)?;
 
-    // Compile Dataset JSON Schema & `field_rules` ONCE before execution (`0` compiles per row).
     let (datasets_decl, primary_ds, rules_decl, output_layout, stop_signal) =
         match manifests.as_ref().and_then(|m| m.cloud.as_ref()) {
             Some(cloud) => (
@@ -719,7 +718,6 @@ pub async fn execute_run_with_controls(
             ),
             None => (&[][..], None, &[][..], OutputLayout::Crawlee, None),
         };
-    let mut evaluator = QualityEvaluator::compile(datasets_decl, primary_ds, rules_decl)?;
 
     let timeout_secs = args.timeout.or_else(|| {
         manifests
@@ -739,6 +737,10 @@ pub async fn execute_run_with_controls(
                 path: steps_path,
             }));
         }
+
+        // Pre-validate step-list package & engine availability BEFORE purging `./storage/`.
+        let validation = validate_step_list(&dir, cloud)?;
+
         let existing_url = get_env_var(parent_env, "GOODFETCH_URL")
             .filter(|s| !s.trim().is_empty())
             .map(str::to_owned);
@@ -749,8 +751,21 @@ pub async fn execute_run_with_controls(
             .product
             .and_then(|p| discover_engine_binary(p, parent_env))
             .map(|d| d.path);
+        if existing_url.is_none() && engine_bin.is_none() {
+            return Err(RunError::StepList(StepListError::EngineRequired {
+                product: validation.product,
+            }));
+        }
 
-        let outcome = run_step_list(StepListRunContext {
+        // Honor `--purge` and start loopback `--proxy` bridge before launching step-list run.
+        prepare_storage(&storage_dir, args.should_purge())?;
+        let proxy_bridge = match resolved_proxy {
+            Some(cfg) => Some(LocalProxyBridge::start(cfg).await?),
+            None => None,
+        };
+        let proxy_server = proxy_bridge.as_ref().map(LocalProxyBridge::proxy_url);
+
+        let outcome_res = run_step_list(StepListRunContext {
             dir: dir.clone(),
             manifest: cloud.clone(),
             input_json: effective_input_for_validation,
@@ -761,11 +776,15 @@ pub async fn execute_run_with_controls(
             engine_token: existing_token,
             engine_bin,
             headed: args.headed,
-            proxy_profile: args.proxy.clone(),
-            output_mode: ctx.output,
+            proxy_server,
             timeout_seconds: timeout_secs,
         })
-        .await?;
+        .await;
+
+        if let Some(bridge) = proxy_bridge {
+            bridge.shutdown().await;
+        }
+        let outcome = outcome_res?;
 
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         return Ok(RunReport {
@@ -784,6 +803,10 @@ pub async fn execute_run_with_controls(
             captured_logs: String::new(),
         });
     }
+
+    // Compile Dataset JSON Schema & `field_rules` ONCE before code-recipe execution (`0` compiles
+    // per row); deferred past the step-list return so step-list runs never compile schemas twice.
+    let mut evaluator = QualityEvaluator::compile(datasets_decl, primary_ds, rules_decl)?;
 
     // 4. Pre-validate execution mode (container build/limits OR host engine/command) BEFORE purging.
     let declared_product = manifests.as_ref().and_then(|m| m.product);

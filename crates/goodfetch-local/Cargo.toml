@@ -15,9 +15,11 @@ axum = { version = "0.8.9", default-features = false, features = ["http1", "json
 clap.workspace = true
 getrandom.workspace = true
 goodfetch-core.workspace = true
+goodfetch-step-format.workspace = true
+goodfetch-step-runner.workspace = true
 goodfetch-vault.workspace = true
-jsonschema = { version = "0.45.0", default-features = false }
-regex = "1.13.1"
+jsonschema.workspace = true
+regex.workspace = true
 reqwest.workspace = true
 secrecy.workspace = true
 serde.workspace = true
@@ -27,14 +29,15 @@ tempfile.workspace = true
 thiserror.workspace = true
 time.workspace = true
 tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
-toml_edit = "0.25.21"
-url = "2.5.9"
+toml_edit.workspace = true
+url.workspace = true
 uuid.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
-futures-util = "0.3.34"
-tokio-tungstenite = { version = "0.29.0", default-features = false, features = ["connect", "handshake"] }
+futures-util.workspace = true
+goodfetch-step-runner = { path = "../goodfetch-step-runner", features = ["test-support"] }
+tokio-tungstenite.workspace = true
 
 [lints]
 workspace = true

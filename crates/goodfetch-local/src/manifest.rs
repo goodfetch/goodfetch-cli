@@ -453,6 +453,8 @@ pub struct CloudManifest {
     pub runtime: Option<CloudRuntime>,
     pub main: Option<String>,
     pub command: Option<Vec<String>>,
+    #[serde(default)]
+    pub settings: serde_json::Map<String, serde_json::Value>,
     pub inputs: Vec<CloudInputDecl>,
     pub apify_input_schema: Option<String>,
     pub run: Option<CloudRun>,
@@ -2554,16 +2556,36 @@ fn validate_cloud_toml_table(
         },
     };
 
-    if let Some(settings) = table.get("settings")
-        && settings.as_table().is_none()
-    {
-        push_issue(
-            issues,
-            CLOUD_MANIFEST_FILE,
-            &["settings"],
-            "settings must be a table.",
-        );
-    }
+    let settings = match table.get("settings") {
+        None => serde_json::Map::new(),
+        Some(v) => match v.as_table() {
+            Some(_) => match v.to_json() {
+                Ok(serde_json::Value::Object(map)) => map,
+                Ok(_) => {
+                    push_issue(
+                        issues,
+                        CLOUD_MANIFEST_FILE,
+                        &["settings"],
+                        "settings must be a table.",
+                    );
+                    serde_json::Map::new()
+                }
+                Err(err) => {
+                    push_issue(issues, CLOUD_MANIFEST_FILE, &["settings"], err);
+                    serde_json::Map::new()
+                }
+            },
+            None => {
+                push_issue(
+                    issues,
+                    CLOUD_MANIFEST_FILE,
+                    &["settings"],
+                    "settings must be a table.",
+                );
+                serde_json::Map::new()
+            }
+        },
+    };
 
     let inputs = match table.get("inputs") {
         None => Vec::new(),
@@ -3016,6 +3038,7 @@ fn validate_cloud_toml_table(
         runtime,
         main,
         command,
+        settings,
         inputs,
         apify_input_schema,
         run,

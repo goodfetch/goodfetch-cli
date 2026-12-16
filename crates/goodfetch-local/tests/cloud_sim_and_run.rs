@@ -469,13 +469,18 @@ async fn cross_os_step_list_dispatch_checks_format_major_up_front() {
 
     std::fs::write(
         tmp.path().join("goodfetch-cloud.toml"),
-        "format = \"1\"\nproduct = \"foxhound\"\nentry = \"steps.json\"\n",
+        "format = \"1\"\nproduct = \"collie\"\nentry = \"steps.json\"\n",
     )
     .expect("write v1");
+    std::fs::write(
+        tmp.path().join("steps.json"),
+        r#"{"format":"1","steps":[{"id":"st_1","name":"open","do":[{"id":"ac_1","kind":"go","url":"https://example.com/"}]}]}"#,
+    )
+    .expect("write valid v1 steps");
     let err_v1 = execute_run(&base_args, &ctx, &BTreeMap::new(), None)
         .await
-        .expect_err("format 1 hits runner-unavailable seam");
-    assert_eq!(err_v1.error_code(), "step_list_unavailable");
+        .expect_err("format 1 without engine fails with engine_required");
+    assert_eq!(err_v1.error_code(), "engine_required");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
