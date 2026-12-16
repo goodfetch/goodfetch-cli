@@ -10,8 +10,31 @@ publish.workspace = true
 description = "Goodfetch Cloud authentication, secrets, registry, and API commands."
 
 [dependencies]
+base64.workspace = true
 clap.workspace = true
+form_urlencoded = "1.2.3"
+getrandom.workspace = true
 goodfetch-core.workspace = true
+goodfetch-telemetry.workspace = true
+goodfetch-vault.workspace = true
+p256 = { version = "0.14.0", default-features = false, features = ["ecdsa", "std"] }
+reqwest.workspace = true
+rpassword = "7.5.5"
+secrecy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "time"] }
+toml_edit = { version = "0.25.21", default-features = false, features = ["parse"] }
+url = "2.5.9"
+uuid.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [lints]
 workspace = true
