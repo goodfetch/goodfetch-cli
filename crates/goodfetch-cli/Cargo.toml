@@ -1,0 +1,37 @@
+[package]
+name = "goodfetch-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+description = "Standalone command-line interface for Goodfetch."
+
+[[bin]]
+name = "goodfetch"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+flate2.workspace = true
+goodfetch-cloud-client.workspace = true
+goodfetch-core.workspace = true
+goodfetch-local.workspace = true
+goodfetch-telemetry.workspace = true
+goodfetch-vault.workspace = true
+reqwest.workspace = true
+secrecy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tar.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
+
+[lints]
+workspace = true
