@@ -17,10 +17,16 @@ use goodfetch_core::paths::write_atomic;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use subtle::ConstantTimeEq;
 use thiserror::Error;
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, oneshot};
 use uuid::Uuid;
+
+use crate::storage::{
+    CRAWLEE_METADATA_FILE, delete_kvs_record as storage_delete_kvs_record, next_dataset_sequence,
+    resolve_kvs_read_path, validate_storage_segment, write_kvs_record,
+};
 
 /// Errors starting or operating the local `--cloud-sim` loopback server.
 #[derive(Debug, Error)]
@@ -81,33 +87,16 @@ impl SimState {
         let Some(candidate) = presented else {
             return false;
         };
-        constant_time_eq(
-            candidate.as_bytes(),
-            self.run_token.expose_secret().as_bytes(),
+        bool::from(
+            candidate
+                .as_bytes()
+                .ct_eq(self.run_token.expose_secret().as_bytes()),
         )
     }
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
 fn is_safe_segment(seg: &str) -> bool {
-    !seg.is_empty()
-        && seg.len() <= 128
-        && seg != "."
-        && seg != ".."
-        && !seg.contains('/')
-        && !seg.contains('\\')
-        && !seg.contains('\0')
-        && !seg.chars().any(char::is_control)
+    validate_storage_segment(seg).is_ok()
 }
 
 fn mint_ephemeral_run_token() -> Result<SecretString, CloudSimError> {
@@ -139,16 +128,13 @@ impl CloudSimServer {
     /// Starts a new `--cloud-sim` server bound strictly to `127.0.0.1:0` with a freshly minted
     /// ephemeral per-run Run token backed by `storage_dir`.
     pub async fn start(storage_dir: PathBuf) -> Result<Self, CloudSimError> {
-        for sub in [
-            storage_dir.join("datasets/default"),
-            storage_dir.join("key_value_stores/default"),
-            storage_dir.join("request_queues/default"),
-        ] {
-            fs::create_dir_all(&sub).map_err(|source| CloudSimError::StorageInit {
-                path: sub.display().to_string(),
-                source,
-            })?;
-        }
+        let init_dir = storage_dir.clone();
+        let initial = tokio::task::spawn_blocking(move || init_storage_and_load_state(&init_dir))
+            .await
+            .map_err(|err| CloudSimError::StorageInit {
+                path: storage_dir.display().to_string(),
+                source: io::Error::other(err.to_string()),
+            })??;
 
         let run_token = mint_ephemeral_run_token()?;
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -162,8 +148,8 @@ impl CloudSimServer {
             run_token,
             events_tx,
             ephemeral_inputs: Mutex::new(BTreeMap::new()),
-            dataset_counters: Mutex::new(HashMap::new()),
-            queues: Mutex::new(HashMap::new()),
+            dataset_counters: Mutex::new(initial.counters),
+            queues: Mutex::new(initial.queues),
         });
 
         let app = Router::new()
@@ -229,6 +215,15 @@ impl CloudSimServer {
         }
     }
 
+    /// Broadcasts a `migrating` event to all connected WebSocket clients (for graceful-stop rehearsal).
+    pub fn trigger_migrating(&self) {
+        let payload = json!({
+            "eventType": "migrating",
+            "eventData": {}
+        });
+        let _ = self.state.events_tx.send(payload.to_string());
+    }
+
     /// Broadcasts a `persistState` event to all connected WebSocket clients (for graceful-stop rehearsal).
     pub fn trigger_persist_state(&self, is_migrating: bool) {
         let payload = json!({
@@ -259,6 +254,108 @@ impl Drop for CloudSimServer {
     }
 }
 
+struct InitialStorageState {
+    counters: HashMap<String, u64>,
+    queues: HashMap<String, QueueIndex>,
+}
+
+fn init_storage_and_load_state(storage_dir: &Path) -> Result<InitialStorageState, CloudSimError> {
+    for sub in [
+        storage_dir.join("datasets/default"),
+        storage_dir.join("key_value_stores/default"),
+        storage_dir.join("request_queues/default"),
+    ] {
+        fs::create_dir_all(&sub).map_err(|source| CloudSimError::StorageInit {
+            path: sub.display().to_string(),
+            source,
+        })?;
+    }
+
+    let mut counters = HashMap::new();
+    let datasets_root = storage_dir.join("datasets");
+    if let Ok(entries) = fs::read_dir(&datasets_root) {
+        for entry in entries.flatten() {
+            if let Ok(ft) = entry.file_type()
+                && ft.is_dir()
+                && let Some(name) = entry.file_name().to_str()
+            {
+                counters.insert(name.to_owned(), next_dataset_sequence(&entry.path()));
+            }
+        }
+    }
+
+    let mut queues = HashMap::new();
+    let queues_root = storage_dir.join("request_queues");
+    if let Ok(entries) = fs::read_dir(&queues_root) {
+        let mut q_dirs: Vec<(String, PathBuf)> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let ft = entry.file_type().ok()?;
+                if !ft.is_dir() {
+                    return None;
+                }
+                let name = entry.file_name().to_str()?.to_owned();
+                Some((name, entry.path()))
+            })
+            .collect();
+        q_dirs.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for (queue_id, q_dir) in q_dirs {
+            let index = load_persisted_queue(&q_dir);
+            if !index.records.is_empty() {
+                queues.insert(queue_id, index);
+            }
+        }
+    }
+
+    Ok(InitialStorageState { counters, queues })
+}
+
+fn load_persisted_queue(q_dir: &Path) -> QueueIndex {
+    let mut index = QueueIndex::default();
+    let Ok(read_dir) = fs::read_dir(q_dir) else {
+        return index;
+    };
+    let mut files: Vec<PathBuf> = read_dir
+        .flatten()
+        .filter_map(|entry| {
+            let ft = entry.file_type().ok()?;
+            if !ft.is_file() {
+                return None;
+            }
+            let path = entry.path();
+            if path.file_name().and_then(|n| n.to_str()) == Some(CRAWLEE_METADATA_FILE) {
+                return None;
+            }
+            if path.extension().and_then(|e| e.to_str()) == Some("json") {
+                Some(path)
+            } else {
+                None
+            }
+        })
+        .collect();
+    files.sort();
+
+    for path in files {
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        let Ok(rec) = serde_json::from_slice::<QueueRequestRecord>(&bytes) else {
+            continue;
+        };
+        if index.records.contains_key(&rec.id) {
+            continue;
+        }
+        index.order.push(rec.id.clone());
+        index
+            .by_unique_key
+            .insert(rec.unique_key.clone(), rec.id.clone());
+        index.records.insert(rec.id.clone(), rec);
+    }
+
+    index
+}
+
 fn unauthorized_response() -> Response {
     (
         StatusCode::UNAUTHORIZED,
@@ -281,6 +378,14 @@ fn bad_request_response(msg: &str) -> Response {
                 "message": msg
             }
         })),
+    )
+        .into_response()
+}
+
+fn internal_error_response(msg: String) -> Response {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        axum::Json(json!({"error": {"message": msg}})),
     )
         .into_response()
 }
@@ -309,13 +414,22 @@ async fn push_dataset_items(
     };
 
     let ds_dir = state.storage_dir.join("datasets").join(&id);
-    if let Err(err) = fs::create_dir_all(&ds_dir) {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            axum::Json(json!({"error": {"message": err.to_string()}})),
-        )
-            .into_response();
-    }
+    let already_known = {
+        let Ok(counters) = state.dataset_counters.lock() else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
+        counters.contains_key(&id)
+    };
+
+    let scanned_initial = if already_known {
+        None
+    } else {
+        let scan_dir = ds_dir.clone();
+        match tokio::task::spawn_blocking(move || next_dataset_sequence(&scan_dir)).await {
+            Ok(seq) => Some(seq),
+            Err(err) => return internal_error_response(err.to_string()),
+        }
+    };
 
     let start_seq = {
         let Ok(mut counters) = state.dataset_counters.lock() else {
@@ -323,48 +437,34 @@ async fn push_dataset_items(
         };
         let entry = counters
             .entry(id.clone())
-            .or_insert_with(|| next_dataset_sequence(&ds_dir));
+            .or_insert_with(|| scanned_initial.unwrap_or(1));
         let start = *entry;
         *entry += items.len() as u64;
         start
     };
 
-    for (offset, item) in items.iter().enumerate() {
-        let seq = start_seq + (offset as u64);
-        let file_path = ds_dir.join(format!("{seq:09}.json"));
-        let Ok(encoded) = serde_json::to_vec_pretty(item) else {
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        };
-        if let Err(err) = write_atomic(&file_path, &encoded, false) {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                axum::Json(json!({"error": {"message": err.to_string()}})),
-            )
-                .into_response();
+    let item_count = items.len();
+    let write_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        fs::create_dir_all(&ds_dir).map_err(|err| err.to_string())?;
+        for (offset, item) in items.iter().enumerate() {
+            let seq = start_seq + (offset as u64);
+            let file_path = ds_dir.join(format!("{seq:09}.json"));
+            let encoded = serde_json::to_vec_pretty(item).map_err(|err| err.to_string())?;
+            write_atomic(&file_path, &encoded, false).map_err(|err| err.to_string())?;
         }
-    }
+        Ok(())
+    })
+    .await;
 
-    (
-        StatusCode::CREATED,
-        axum::Json(json!({ "data": { "count": items.len() } })),
-    )
-        .into_response()
-}
-
-fn next_dataset_sequence(ds_dir: &Path) -> u64 {
-    let Ok(entries) = fs::read_dir(ds_dir) else {
-        return 1;
-    };
-    let mut max_seq = 0u64;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        if let Some(stem) = name.to_str().and_then(|s| s.strip_suffix(".json"))
-            && let Ok(n) = stem.parse::<u64>()
-        {
-            max_seq = max_seq.max(n);
-        }
+    match write_res {
+        Ok(Ok(())) => (
+            StatusCode::CREATED,
+            axum::Json(json!({ "data": { "count": item_count } })),
+        )
+            .into_response(),
+        Ok(Err(msg)) => internal_error_response(msg),
+        Err(err) => internal_error_response(err.to_string()),
     }
-    max_seq + 1
 }
 
 async fn get_dataset_items(
@@ -380,37 +480,44 @@ async fn get_dataset_items(
         return bad_request_response("Invalid dataset identifier.");
     }
     let ds_dir = state.storage_dir.join("datasets").join(&id);
-    let mut items = Vec::new();
-    if let Ok(read_dir) = fs::read_dir(&ds_dir) {
-        let mut paths: Vec<PathBuf> = read_dir
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
-            .collect();
-        paths.sort();
-        for path in paths {
-            if let Ok(bytes) = fs::read(&path)
-                && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
-            {
-                items.push(val);
+    let read_res = tokio::task::spawn_blocking(move || -> Vec<Value> {
+        let mut items = Vec::new();
+        if let Ok(read_dir) = fs::read_dir(&ds_dir) {
+            let mut paths: Vec<PathBuf> = read_dir
+                .flatten()
+                .filter_map(|entry| {
+                    let ft = entry.file_type().ok()?;
+                    if !ft.is_file() {
+                        return None;
+                    }
+                    let p = entry.path();
+                    if p.file_name().and_then(|n| n.to_str()) == Some(CRAWLEE_METADATA_FILE) {
+                        return None;
+                    }
+                    if p.extension().and_then(|e| e.to_str()) == Some("json") {
+                        Some(p)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            paths.sort();
+            for path in paths {
+                if let Ok(bytes) = fs::read(&path)
+                    && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
+                {
+                    items.push(val);
+                }
             }
         }
-    }
-    (StatusCode::OK, axum::Json(Value::Array(items))).into_response()
-}
+        items
+    })
+    .await;
 
-fn resolve_kvs_read_path(store_dir: &Path, key: &str) -> Option<PathBuf> {
-    let direct = store_dir.join(key);
-    if direct.is_file() {
-        return Some(direct);
+    match read_res {
+        Ok(items) => (StatusCode::OK, axum::Json(Value::Array(items))).into_response(),
+        Err(err) => internal_error_response(err.to_string()),
     }
-    if !key.contains('.') {
-        let with_json = store_dir.join(format!("{key}.json"));
-        if with_json.is_file() {
-            return Some(with_json);
-        }
-    }
-    None
 }
 
 async fn get_kvs_record(
@@ -439,15 +546,18 @@ async fn get_kvs_record(
     }
 
     let store_dir = state.storage_dir.join("key_value_stores").join(&id);
-    let Some(path) = resolve_kvs_read_path(&store_dir, &key) else {
-        return (
-            StatusCode::NOT_FOUND,
-            axum::Json(json!({"error": {"type": "record_not_found"}})),
-        )
-            .into_response();
-    };
-    match fs::read(&path) {
-        Ok(bytes) => {
+    let read_res =
+        tokio::task::spawn_blocking(move || -> Result<Option<(PathBuf, Vec<u8>)>, io::Error> {
+            let Some(path) = resolve_kvs_read_path(&store_dir, &key) else {
+                return Ok(None);
+            };
+            let bytes = fs::read(&path)?;
+            Ok(Some((path, bytes)))
+        })
+        .await;
+
+    match read_res {
+        Ok(Ok(Some((path, bytes)))) => {
             let ct = if path.extension().and_then(|e| e.to_str()) == Some("json")
                 || serde_json::from_slice::<Value>(&bytes).is_ok()
             {
@@ -457,11 +567,13 @@ async fn get_kvs_record(
             };
             (StatusCode::OK, [(header::CONTENT_TYPE, ct)], bytes).into_response()
         }
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            axum::Json(json!({"error": {"message": err.to_string()}})),
+        Ok(Ok(None)) => (
+            StatusCode::NOT_FOUND,
+            axum::Json(json!({"error": {"type": "record_not_found"}})),
         )
             .into_response(),
+        Ok(Err(err)) => internal_error_response(err.to_string()),
+        Err(err) => internal_error_response(err.to_string()),
     }
 }
 
@@ -478,32 +590,29 @@ async fn put_kvs_record(
     if !is_safe_segment(&id) || !is_safe_segment(&key) {
         return bad_request_response("Invalid key-value store or record key.");
     }
-    let store_dir = state.storage_dir.join("key_value_stores").join(&id);
-    if let Err(err) = fs::create_dir_all(&store_dir) {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            axum::Json(json!({"error": {"message": err.to_string()}})),
-        )
-            .into_response();
+
+    if id == "default"
+        && let Ok(mut ephemeral) = state.ephemeral_inputs.lock()
+    {
+        ephemeral.remove(&key);
     }
+
+    let store_dir = state.storage_dir.join("key_value_stores").join(&id);
     let is_json = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|ct| ct.contains("json"));
-    let filename = if !key.contains('.') && is_json {
-        format!("{key}.json")
-    } else {
-        key
-    };
-    let target = store_dir.join(filename);
-    if let Err(err) = write_atomic(&target, &body, false) {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            axum::Json(json!({"error": {"message": err.to_string()}})),
-        )
-            .into_response();
+
+    let write_res = tokio::task::spawn_blocking(move || {
+        write_kvs_record(&store_dir, &key, &body, is_json).map(|_| ())
+    })
+    .await;
+
+    match write_res {
+        Ok(Ok(())) => StatusCode::CREATED.into_response(),
+        Ok(Err(err)) => internal_error_response(err.to_string()),
+        Err(err) => internal_error_response(err.to_string()),
     }
-    StatusCode::CREATED.into_response()
 }
 
 async fn delete_kvs_record(
@@ -518,11 +627,22 @@ async fn delete_kvs_record(
     if !is_safe_segment(&id) || !is_safe_segment(&key) {
         return bad_request_response("Invalid key-value store or record key.");
     }
-    let store_dir = state.storage_dir.join("key_value_stores").join(&id);
-    if let Some(path) = resolve_kvs_read_path(&store_dir, &key) {
-        let _ = fs::remove_file(path);
+
+    if id == "default"
+        && let Ok(mut ephemeral) = state.ephemeral_inputs.lock()
+    {
+        ephemeral.remove(&key);
     }
-    StatusCode::NO_CONTENT.into_response()
+
+    let store_dir = state.storage_dir.join("key_value_stores").join(&id);
+    let del_res =
+        tokio::task::spawn_blocking(move || storage_delete_kvs_record(&store_dir, &key)).await;
+
+    match del_res {
+        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Err(err)) => internal_error_response(err.to_string()),
+        Err(err) => internal_error_response(err.to_string()),
+    }
 }
 
 #[derive(Deserialize)]
@@ -539,14 +659,19 @@ async fn enqueue_request(
     AxumPath(id): AxumPath<String>,
     Query(query): Query<AuthQuery>,
     headers: HeaderMap,
-    axum::Json(payload): axum::Json<EnqueuePayload>,
+    body: Bytes,
 ) -> Response {
+    // Authenticate BEFORE parsing JSON body so unauthenticated callers always receive 401.
     if !state.verify_token(&headers, query.token.as_deref()) {
         return unauthorized_response();
     }
     if !is_safe_segment(&id) {
         return bad_request_response("Invalid request queue identifier.");
     }
+    let payload: EnqueuePayload = match serde_json::from_slice(&body) {
+        Ok(p) => p,
+        Err(err) => return bad_request_response(&format!("Body must be valid JSON: {err}")),
+    };
 
     let unique_key = payload.unique_key.unwrap_or_else(|| payload.url.clone());
 
@@ -580,10 +705,19 @@ async fn enqueue_request(
 
     if !was_present {
         let q_dir = state.storage_dir.join("request_queues").join(&id);
-        let _ = fs::create_dir_all(&q_dir);
-        if let Ok(bytes) = serde_json::to_vec_pretty(&record) {
-            let _ = write_atomic(&q_dir.join(format!("{}.json", record.id)), &bytes, false);
-        }
+        let rec_to_save = record.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if fs::create_dir_all(&q_dir).is_ok()
+                && let Ok(bytes) = serde_json::to_vec_pretty(&rec_to_save)
+            {
+                let _ = write_atomic(
+                    &q_dir.join(format!("{}.json", rec_to_save.id)),
+                    &bytes,
+                    false,
+                );
+            }
+        })
+        .await;
     }
 
     (
@@ -674,14 +808,19 @@ async fn update_queue_request(
     AxumPath((id, req_id)): AxumPath<(String, String)>,
     Query(query): Query<AuthQuery>,
     headers: HeaderMap,
-    axum::Json(payload): axum::Json<UpdateRequestPayload>,
+    body: Bytes,
 ) -> Response {
+    // Authenticate BEFORE parsing JSON body so unauthenticated callers always receive 401.
     if !state.verify_token(&headers, query.token.as_deref()) {
         return unauthorized_response();
     }
     if !is_safe_segment(&id) || !is_safe_segment(&req_id) {
         return bad_request_response("Invalid request queue or request identifier.");
     }
+    let payload: UpdateRequestPayload = match serde_json::from_slice(&body) {
+        Ok(p) => p,
+        Err(err) => return bad_request_response(&format!("Body must be valid JSON: {err}")),
+    };
 
     let updated = {
         let Ok(mut queues) = state.queues.lock() else {
@@ -703,9 +842,19 @@ async fn update_queue_request(
     };
 
     let q_dir = state.storage_dir.join("request_queues").join(&id);
-    if let Ok(bytes) = serde_json::to_vec_pretty(&updated) {
-        let _ = write_atomic(&q_dir.join(format!("{}.json", updated.id)), &bytes, false);
-    }
+    let rec_to_save = updated.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        if fs::create_dir_all(&q_dir).is_ok()
+            && let Ok(bytes) = serde_json::to_vec_pretty(&rec_to_save)
+        {
+            let _ = write_atomic(
+                &q_dir.join(format!("{}.json", rec_to_save.id)),
+                &bytes,
+                false,
+            );
+        }
+    })
+    .await;
 
     (StatusCode::OK, axum::Json(json!({ "data": updated }))).into_response()
 }

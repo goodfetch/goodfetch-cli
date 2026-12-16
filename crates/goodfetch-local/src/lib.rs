@@ -7,10 +7,12 @@ pub mod doctor;
 pub mod field_rules;
 pub mod init;
 pub mod manifest;
+pub mod proxy;
 pub mod run;
 pub mod secrets;
 pub mod skill;
 pub mod step_list;
+pub mod storage;
 pub mod validate;
 
 use clap::Subcommand;

@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use goodfetch_core::{ConfigPaths, CredentialStoreMode};
 use goodfetch_local::secrets::{
     GOODFETCH_CLOUD_TOKEN_ENV, SecretMasker, SecretResolutionOptions, build_child_env,
-    parse_env_file, resolve_secrets,
+    build_child_env_mode, get_env_var_mode, parse_env_file, resolve_secrets,
 };
 use goodfetch_vault::{Namespace, Vault, VaultOpenOptions};
 use secrecy::{ExposeSecret, SecretString};
@@ -159,7 +159,54 @@ fn secret_masker_masks_values_at_least_8_bytes_including_across_chunk_boundaries
 }
 
 #[test]
-fn child_env_strips_goodfetch_cloud_token_unless_pass_token_is_set() {
+fn secret_masker_never_leaks_overlapping_prefix_or_substring_secrets_across_chunk_boundaries() {
+    // 1. Prefix overlap: S1 is a strict prefix of S2
+    let prefix_secrets = [
+        SecretString::from("token_1234".to_owned()),
+        SecretString::from("token_1234_secret_suffix".to_owned()),
+    ];
+    let payload = b"before token_1234_secret_suffix after";
+    // Test EVERY possible single-split boundary and 1-byte streaming
+    for split in 0..=payload.len() {
+        let mut masker = SecretMasker::from_secrets(prefix_secrets.iter());
+        let mut out = masker.push_chunk(&payload[..split]);
+        out.extend_from_slice(&masker.push_chunk(&payload[split..]));
+        out.extend_from_slice(&masker.finish());
+        let rendered = String::from_utf8(out).expect("utf8");
+        assert_eq!(
+            rendered, "before [REDACTED] after",
+            "prefix secret leaked at split {split}: {rendered}"
+        );
+    }
+
+    // 2. Substring overlap: S1 sits strictly inside S2
+    let sub_secrets = [
+        SecretString::from("12345678".to_owned()),
+        SecretString::from("prefix_12345678_suffix".to_owned()),
+    ];
+    let sub_payload = b"log=xxxx_prefix_12345678_suffix end";
+    for split in 0..=sub_payload.len() {
+        let mut masker = SecretMasker::from_secrets(sub_secrets.iter());
+        let mut out = masker.push_chunk(&sub_payload[..split]);
+        out.extend_from_slice(&masker.push_chunk(&sub_payload[split..]));
+        out.extend_from_slice(&masker.finish());
+        let rendered = String::from_utf8(out).expect("utf8");
+        assert_eq!(
+            rendered, "log=xxxx_[REDACTED] end",
+            "substring secret leaked at split {split}: {rendered}"
+        );
+    }
+
+    // 3. Single-shot `mask_str` matches streaming output without cloning
+    let masker = SecretMasker::from_secrets(sub_secrets.iter());
+    assert_eq!(
+        masker.mask_str("log=xxxx_prefix_12345678_suffix end"),
+        "log=xxxx_[REDACTED] end"
+    );
+}
+
+#[test]
+fn child_env_strips_tokens_and_age_vars_across_parent_and_extra_env_including_windows_casing() {
     let base = BTreeMap::from([
         ("PATH".to_owned(), "/usr/bin".to_owned()),
         (
@@ -171,24 +218,80 @@ fn child_env_strips_goodfetch_cloud_token_unless_pass_token_is_set() {
             "do-not-expose-passphrase".to_owned(),
         ),
     ]);
+    let extra = BTreeMap::from([
+        (
+            "GOODFETCH_AGE_IDENTITY".to_owned(),
+            "/tmp/secret.key".to_owned(),
+        ),
+        (
+            "GOODFETCH_AGE_PASSPHRASE".to_owned(),
+            "from-env-file-passphrase".to_owned(),
+        ),
+        (
+            GOODFETCH_CLOUD_TOKEN_ENV.to_owned(),
+            "gft_from_env_file_token".to_owned(),
+        ),
+        ("SAFE_EXTRA".to_owned(), "ok".to_owned()),
+    ]);
 
-    let stripped = build_child_env(&base, &BTreeMap::new(), &BTreeMap::new(), false);
+    let stripped = build_child_env(&base, &extra, &BTreeMap::new(), false);
     assert!(!stripped.contains_key(GOODFETCH_CLOUD_TOKEN_ENV));
     assert!(!stripped.contains_key("GOODFETCH_AGE_PASSPHRASE"));
+    assert!(!stripped.contains_key("GOODFETCH_AGE_IDENTITY"));
+    assert_eq!(stripped.get("SAFE_EXTRA").map(String::as_str), Some("ok"));
     assert_eq!(stripped.get("PATH").map(String::as_str), Some("/usr/bin"));
 
-    let passed = build_child_env(&base, &BTreeMap::new(), &BTreeMap::new(), true);
+    let passed = build_child_env(&base, &extra, &BTreeMap::new(), true);
     assert_eq!(
         passed.get(GOODFETCH_CLOUD_TOKEN_ENV).map(String::as_str),
         Some("gft_topsecret012345678901234567890123456789012345")
     );
     assert!(!passed.contains_key("GOODFETCH_AGE_PASSPHRASE"));
+    assert!(!passed.contains_key("GOODFETCH_AGE_IDENTITY"));
+
+    // Windows case-insensitive semantics: mixed-case Path, cloud token, and age keys
+    let win_parent = BTreeMap::from([
+        ("Path".to_owned(), "C:\\Windows\\System32".to_owned()),
+        (
+            "goodfetch_cloud_token".to_owned(),
+            "gft_win_secret".to_owned(),
+        ),
+        ("Goodfetch_Age_Passphrase".to_owned(), "win-pass".to_owned()),
+    ]);
+    let win_extra = BTreeMap::from([
+        ("goodfetch_age_identity".to_owned(), "C:\\id.age".to_owned()),
+        (
+            "Goodfetch_Cloud_Token".to_owned(),
+            "gft_win_extra".to_owned(),
+        ),
+    ]);
+    assert_eq!(
+        get_env_var_mode(&win_parent, "PATH", true),
+        Some("C:\\Windows\\System32")
+    );
+    let win_child = build_child_env_mode(&win_parent, &win_extra, &BTreeMap::new(), false, true);
+    assert!(
+        !win_child
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case(GOODFETCH_CLOUD_TOKEN_ENV))
+    );
+    assert!(
+        !win_child
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("GOODFETCH_AGE_PASSPHRASE"))
+    );
+    assert!(
+        !win_child
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("GOODFETCH_AGE_IDENTITY"))
+    );
 }
 
 #[test]
-fn parse_env_file_handles_comments_exports_and_quotes() {
+fn parse_env_file_handles_quotes_inline_comments_and_rejects_invalid_keys_and_unterminated_escapes()
+{
     let parsed = parse_env_file(
-        "\n# Header\nexport FOO=\"bar\\nbaz\"\nSINGLE='literal\\nval'\nPLAIN = trimmed  \n",
+        "\n# Header\nexport FOO=\"bar\\nbaz\" # inline comment\nSINGLE='literal\\nval' # comment\nPLAIN = trimmed  \n_UNDERSCORE_OK=1\n",
     )
     .expect("parse");
     assert_eq!(parsed.get("FOO").map(String::as_str), Some("bar\nbaz"));
@@ -197,4 +300,21 @@ fn parse_env_file_handles_comments_exports_and_quotes() {
         Some("literal\\nval")
     );
     assert_eq!(parsed.get("PLAIN").map(String::as_str), Some("trimmed"));
+    assert_eq!(parsed.get("_UNDERSCORE_OK").map(String::as_str), Some("1"));
+
+    // Escaped trailing quote is unterminated!
+    assert!(
+        parse_env_file("FOO=\"abc\\\"").is_err(),
+        "unterminated escaped quote must fail"
+    );
+    // Digit-prefixed variable name is invalid!
+    assert!(
+        parse_env_file("1FOO=bar").is_err(),
+        "digit-prefixed env key must fail"
+    );
+    // Non-comment trailing garbage after closing quote must fail!
+    assert!(
+        parse_env_file("FOO=\"bar\" extra").is_err(),
+        "trailing tokens after closing quote must fail"
+    );
 }

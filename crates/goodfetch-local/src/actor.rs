@@ -2,13 +2,24 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use clap::{Args, Subcommand};
 use goodfetch_core::output::{print_error, print_json};
 use goodfetch_core::paths::write_atomic;
 use goodfetch_core::{CliContext, CommandOutcome, ExitCode, OutputMode};
+use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
 use thiserror::Error;
+
+use crate::secrets::get_env_var;
+use crate::storage::{
+    build_sim_url, next_dataset_sequence, resolve_kvs_read_path, validate_storage_segment,
+    write_kvs_record,
+};
+
+const CLOUD_SIM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const CLOUD_SIM_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// CLI arguments for `goodfetch actor`.
 #[derive(Debug, Clone, Args)]
@@ -106,22 +117,32 @@ impl ActorError {
 
 struct CloudSimClientConfig {
     base_url: String,
-    token: String,
+    token: SecretString,
 }
 
 fn detect_cloud_sim(env: &BTreeMap<String, String>) -> Option<CloudSimClientConfig> {
-    if env.get("APIFY_IS_AT_HOME").map(String::as_str) != Some("1") {
+    if get_env_var(env, "APIFY_IS_AT_HOME") != Some("1") {
         return None;
     }
-    let base_url = env.get("APIFY_API_BASE_URL")?.trim().trim_end_matches('/');
-    let token = env.get("APIFY_TOKEN")?.trim();
+    let base_url = get_env_var(env, "APIFY_API_BASE_URL")?
+        .trim()
+        .trim_end_matches('/');
+    let token = get_env_var(env, "APIFY_TOKEN")?.trim();
     if base_url.is_empty() || token.is_empty() {
         return None;
     }
     Some(CloudSimClientConfig {
         base_url: base_url.to_owned(),
-        token: token.to_owned(),
+        token: SecretString::from(token.to_owned()),
     })
+}
+
+fn build_cloud_sim_client() -> Result<reqwest::Client, ActorError> {
+    reqwest::Client::builder()
+        .connect_timeout(CLOUD_SIM_CONNECT_TIMEOUT)
+        .timeout(CLOUD_SIM_REQUEST_TIMEOUT)
+        .build()
+        .map_err(|err| ActorError::Http(err.to_string()))
 }
 
 fn resolve_storage_dir(override_dir: Option<&Path>, env: &BTreeMap<String, String>) -> PathBuf {
@@ -133,7 +154,7 @@ fn resolve_storage_dir(override_dir: Option<&Path>, env: &BTreeMap<String, Strin
         "APIFY_LOCAL_STORAGE_DIR",
         "GOODFETCH_OUTPUT_DIR",
     ] {
-        if let Some(val) = env.get(key)
+        if let Some(val) = get_env_var(env, key)
             && !val.trim().is_empty()
         {
             return PathBuf::from(val);
@@ -142,31 +163,30 @@ fn resolve_storage_dir(override_dir: Option<&Path>, env: &BTreeMap<String, Strin
     PathBuf::from("storage")
 }
 
-fn validate_segment(seg: &str) -> Result<(), ActorError> {
-    if seg.is_empty()
-        || seg.len() > 128
-        || seg == "."
-        || seg == ".."
-        || seg.contains('/')
-        || seg.contains('\\')
-        || seg.contains('\0')
-        || seg.chars().any(char::is_control)
-    {
-        return Err(ActorError::InvalidIdentifier(seg.to_owned()));
-    }
-    Ok(())
+fn validate_segment(seg: &str) -> Result<String, ActorError> {
+    validate_storage_segment(seg).map_err(|_| ActorError::InvalidIdentifier(seg.to_owned()))
 }
 
-fn read_payload_bytes(inline: Option<&str>, file: Option<&Path>) -> Result<Vec<u8>, ActorError> {
+async fn read_payload_bytes(
+    inline: Option<String>,
+    file: Option<PathBuf>,
+) -> Result<Vec<u8>, ActorError> {
     if let Some(text) = inline {
-        return Ok(text.as_bytes().to_vec());
+        return Ok(text.into_bytes());
     }
     if let Some(path) = file {
-        return Ok(fs::read(path)?);
+        return tokio::task::spawn_blocking(move || fs::read(&path))
+            .await
+            .map_err(|err| ActorError::Io(io::Error::other(err.to_string())))?
+            .map_err(ActorError::Io);
     }
-    let mut buf = Vec::new();
-    io::stdin().read_to_end(&mut buf)?;
-    Ok(buf)
+    tokio::task::spawn_blocking(|| {
+        let mut buf = Vec::new();
+        io::stdin().read_to_end(&mut buf)?;
+        Ok(buf)
+    })
+    .await
+    .map_err(|err| ActorError::Io(io::Error::other(err.to_string())))?
 }
 
 /// Dispatches `goodfetch actor` subcommands from the CLI.
@@ -207,38 +227,44 @@ pub async fn execute_actor(
     match &args.action {
         ActorSubcommand::GetInput { storage_dir } => {
             // 1. Prefer explicit non-clobbering temporary input file when set.
-            if let Some(input_file) = env.get("GOODFETCH_INPUT_FILE")
+            if let Some(input_file) = get_env_var(env, "GOODFETCH_INPUT_FILE")
                 && !input_file.trim().is_empty()
             {
-                let path = Path::new(input_file);
-                if path.is_file() {
-                    let bytes = fs::read(path)?;
+                let path = PathBuf::from(input_file);
+                let maybe_bytes = tokio::task::spawn_blocking(move || {
+                    if path.is_file() {
+                        fs::read(&path).map(Some)
+                    } else {
+                        Ok(None)
+                    }
+                })
+                .await
+                .map_err(|err| ActorError::Io(io::Error::other(err.to_string())))??;
+                if let Some(bytes) = maybe_bytes {
                     return serde_json::from_slice(&bytes)
                         .map_err(|err| ActorError::InvalidJson(err.to_string()));
                 }
             }
 
-            let input_key = env
-                .get("ACTOR_INPUT_KEY")
-                .map(String::as_str)
+            let input_key = get_env_var(env, "ACTOR_INPUT_KEY")
                 .filter(|s| !s.is_empty())
                 .unwrap_or("INPUT");
-            validate_segment(input_key)?;
-            let store = env
-                .get("APIFY_DEFAULT_KEY_VALUE_STORE_ID")
-                .map(String::as_str)
+            let input_key = validate_segment(input_key)?;
+            let store = get_env_var(env, "APIFY_DEFAULT_KEY_VALUE_STORE_ID")
                 .filter(|s| !s.is_empty())
                 .unwrap_or("default");
-            validate_segment(store)?;
+            let store = validate_segment(store)?;
 
             if let Some(cfg) = sim {
-                let client = reqwest::Client::new();
+                let client = build_cloud_sim_client()?;
+                let url = build_sim_url(
+                    &cfg.base_url,
+                    &["v2", "key-value-stores", &store, "records", &input_key],
+                )
+                .map_err(ActorError::Http)?;
                 let resp = client
-                    .get(format!(
-                        "{}/v2/key-value-stores/{store}/records/{input_key}",
-                        cfg.base_url
-                    ))
-                    .bearer_auth(&cfg.token)
+                    .get(url)
+                    .bearer_auth(cfg.token.expose_secret())
                     .send()
                     .await
                     .map_err(|err| ActorError::Http(err.to_string()))?;
@@ -257,14 +283,19 @@ pub async fn execute_actor(
             }
 
             let root = resolve_storage_dir(storage_dir.as_deref(), env);
-            let kvs_dir = root.join("key_value_stores").join(store);
-            let candidate = find_local_kvs_file(&kvs_dir, input_key);
-            match candidate {
-                Some(path) => {
-                    let bytes = fs::read(path)?;
-                    serde_json::from_slice(&bytes)
-                        .map_err(|err| ActorError::InvalidJson(err.to_string()))
+            let kvs_dir = root.join("key_value_stores").join(&store);
+            let read_res = tokio::task::spawn_blocking(move || {
+                match resolve_kvs_read_path(&kvs_dir, &input_key) {
+                    Some(path) => fs::read(path).map(Some),
+                    None => Ok(None),
                 }
+            })
+            .await
+            .map_err(|err| ActorError::Io(io::Error::other(err.to_string())))??;
+
+            match read_res {
+                Some(bytes) => serde_json::from_slice(&bytes)
+                    .map_err(|err| ActorError::InvalidJson(err.to_string())),
                 None => Ok(Value::Null),
             }
         }
@@ -277,15 +308,11 @@ pub async fn execute_actor(
         } => {
             let ds = dataset
                 .as_deref()
-                .or_else(|| {
-                    env.get("APIFY_DEFAULT_DATASET_ID")
-                        .map(String::as_str)
-                        .filter(|s| !s.is_empty())
-                })
+                .or_else(|| get_env_var(env, "APIFY_DEFAULT_DATASET_ID").filter(|s| !s.is_empty()))
                 .unwrap_or("default");
-            validate_segment(ds)?;
+            let ds = validate_segment(ds)?;
 
-            let raw = read_payload_bytes(data.as_deref(), file.as_deref())?;
+            let raw = read_payload_bytes(data.clone(), file.clone()).await?;
             let parsed: Value = serde_json::from_slice(&raw)
                 .map_err(|err| ActorError::InvalidJson(err.to_string()))?;
             let items: Vec<Value> = match parsed {
@@ -306,10 +333,12 @@ pub async fn execute_actor(
             };
 
             if let Some(cfg) = sim {
-                let client = reqwest::Client::new();
+                let client = build_cloud_sim_client()?;
+                let url = build_sim_url(&cfg.base_url, &["v2", "datasets", &ds, "items"])
+                    .map_err(ActorError::Http)?;
                 let resp = client
-                    .post(format!("{}/v2/datasets/{ds}/items", cfg.base_url))
-                    .bearer_auth(&cfg.token)
+                    .post(url)
+                    .bearer_auth(cfg.token.expose_secret())
                     .json(&items)
                     .send()
                     .await
@@ -321,15 +350,22 @@ pub async fn execute_actor(
             }
 
             let root = resolve_storage_dir(storage_dir.as_deref(), env);
-            let ds_dir = root.join("datasets").join(ds);
-            fs::create_dir_all(&ds_dir)?;
-            for (seq, item) in (next_local_dataset_seq(&ds_dir)..).zip(items.iter()) {
-                let encoded = serde_json::to_vec_pretty(item)
-                    .map_err(|err| ActorError::InvalidJson(err.to_string()))?;
-                let file_path = ds_dir.join(format!("{seq:09}.json"));
-                write_atomic(&file_path, &encoded, false)?;
-            }
-            Ok(json!({ "pushed": items.len(), "dataset": ds }))
+            let ds_dir = root.join("datasets").join(&ds);
+            let pushed_count = items.len();
+            tokio::task::spawn_blocking(move || -> Result<(), ActorError> {
+                fs::create_dir_all(&ds_dir)?;
+                for (seq, item) in (next_dataset_sequence(&ds_dir)..).zip(items.iter()) {
+                    let encoded = serde_json::to_vec_pretty(item)
+                        .map_err(|err| ActorError::InvalidJson(err.to_string()))?;
+                    let file_path = ds_dir.join(format!("{seq:09}.json"));
+                    write_atomic(&file_path, &encoded, false)?;
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|err| ActorError::Io(io::Error::other(err.to_string())))??;
+
+            Ok(json!({ "pushed": pushed_count, "dataset": ds }))
         }
 
         ActorSubcommand::GetValue {
@@ -337,30 +373,30 @@ pub async fn execute_actor(
             store,
             storage_dir,
         } => {
-            validate_segment(key)?;
+            let key = validate_segment(key)?;
             let store_name = store
                 .as_deref()
                 .or_else(|| {
-                    env.get("APIFY_DEFAULT_KEY_VALUE_STORE_ID")
-                        .map(String::as_str)
-                        .filter(|s| !s.is_empty())
+                    get_env_var(env, "APIFY_DEFAULT_KEY_VALUE_STORE_ID").filter(|s| !s.is_empty())
                 })
                 .unwrap_or("default");
-            validate_segment(store_name)?;
+            let store_name = validate_segment(store_name)?;
 
             if let Some(cfg) = sim {
-                let client = reqwest::Client::new();
+                let client = build_cloud_sim_client()?;
+                let url = build_sim_url(
+                    &cfg.base_url,
+                    &["v2", "key-value-stores", &store_name, "records", &key],
+                )
+                .map_err(ActorError::Http)?;
                 let resp = client
-                    .get(format!(
-                        "{}/v2/key-value-stores/{store_name}/records/{key}",
-                        cfg.base_url
-                    ))
-                    .bearer_auth(&cfg.token)
+                    .get(url)
+                    .bearer_auth(cfg.token.expose_secret())
                     .send()
                     .await
                     .map_err(|err| ActorError::Http(err.to_string()))?;
                 if resp.status() == reqwest::StatusCode::NOT_FOUND {
-                    return Err(ActorError::NotFound(key.clone()));
+                    return Err(ActorError::NotFound(key));
                 }
                 if !resp.status().is_success() {
                     return Err(ActorError::Http(format!("status {}", resp.status())));
@@ -373,11 +409,20 @@ pub async fn execute_actor(
             }
 
             let root = resolve_storage_dir(storage_dir.as_deref(), env);
-            let kvs_dir = root.join("key_value_stores").join(store_name);
-            let Some(path) = find_local_kvs_file(&kvs_dir, key) else {
-                return Err(ActorError::NotFound(key.clone()));
+            let kvs_dir = root.join("key_value_stores").join(&store_name);
+            let key_for_fs = key.clone();
+            let maybe_bytes = tokio::task::spawn_blocking(move || {
+                match resolve_kvs_read_path(&kvs_dir, &key_for_fs) {
+                    Some(path) => fs::read(path).map(Some),
+                    None => Ok(None),
+                }
+            })
+            .await
+            .map_err(|err| ActorError::Io(io::Error::other(err.to_string())))??;
+
+            let Some(bytes) = maybe_bytes else {
+                return Err(ActorError::NotFound(key));
             };
-            let bytes = fs::read(path)?;
             Ok(decode_value_bytes(&bytes))
         }
 
@@ -388,33 +433,33 @@ pub async fn execute_actor(
             store,
             storage_dir,
         } => {
-            validate_segment(key)?;
+            let key = validate_segment(key)?;
             let store_name = store
                 .as_deref()
                 .or_else(|| {
-                    env.get("APIFY_DEFAULT_KEY_VALUE_STORE_ID")
-                        .map(String::as_str)
-                        .filter(|s| !s.is_empty())
+                    get_env_var(env, "APIFY_DEFAULT_KEY_VALUE_STORE_ID").filter(|s| !s.is_empty())
                 })
                 .unwrap_or("default");
-            validate_segment(store_name)?;
+            let store_name = validate_segment(store_name)?;
 
-            let bytes = read_payload_bytes(value.as_deref(), file.as_deref())?;
+            let bytes = read_payload_bytes(value.clone(), file.clone()).await?;
             let is_json = serde_json::from_slice::<Value>(&bytes).is_ok();
 
             if let Some(cfg) = sim {
-                let client = reqwest::Client::new();
+                let client = build_cloud_sim_client()?;
+                let url = build_sim_url(
+                    &cfg.base_url,
+                    &["v2", "key-value-stores", &store_name, "records", &key],
+                )
+                .map_err(ActorError::Http)?;
                 let content_type = if is_json {
                     "application/json"
                 } else {
                     "text/plain; charset=utf-8"
                 };
                 let resp = client
-                    .put(format!(
-                        "{}/v2/key-value-stores/{store_name}/records/{key}",
-                        cfg.base_url
-                    ))
-                    .bearer_auth(&cfg.token)
+                    .put(url)
+                    .bearer_auth(cfg.token.expose_secret())
                     .header(reqwest::header::CONTENT_TYPE, content_type)
                     .body(bytes)
                     .send()
@@ -427,47 +472,17 @@ pub async fn execute_actor(
             }
 
             let root = resolve_storage_dir(storage_dir.as_deref(), env);
-            let kvs_dir = root.join("key_value_stores").join(store_name);
-            fs::create_dir_all(&kvs_dir)?;
-            let filename = if !key.contains('.') && is_json {
-                format!("{key}.json")
-            } else {
-                key.clone()
-            };
-            write_atomic(&kvs_dir.join(filename), &bytes, false)?;
+            let kvs_dir = root.join("key_value_stores").join(&store_name);
+            let key_for_fs = key.clone();
+            tokio::task::spawn_blocking(move || {
+                write_kvs_record(&kvs_dir, &key_for_fs, &bytes, is_json).map(|_| ())
+            })
+            .await
+            .map_err(|err| ActorError::Io(io::Error::other(err.to_string())))??;
+
             Ok(json!({ "key": key, "store": store_name, "saved": true }))
         }
     }
-}
-
-fn find_local_kvs_file(kvs_dir: &Path, key: &str) -> Option<PathBuf> {
-    let direct = kvs_dir.join(key);
-    if direct.is_file() {
-        return Some(direct);
-    }
-    if !key.contains('.') {
-        let with_json = kvs_dir.join(format!("{key}.json"));
-        if with_json.is_file() {
-            return Some(with_json);
-        }
-    }
-    None
-}
-
-fn next_local_dataset_seq(ds_dir: &Path) -> u64 {
-    let Ok(entries) = fs::read_dir(ds_dir) else {
-        return 1;
-    };
-    let mut max_seq = 0u64;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        if let Some(stem) = name.to_str().and_then(|s| s.strip_suffix(".json"))
-            && let Ok(n) = stem.parse::<u64>()
-        {
-            max_seq = max_seq.max(n);
-        }
-    }
-    max_seq + 1
 }
 
 fn decode_value_bytes(bytes: &[u8]) -> Value {

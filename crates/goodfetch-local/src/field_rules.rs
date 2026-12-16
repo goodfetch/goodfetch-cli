@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::sync::OnceLock;
 
 use regex::Regex;
@@ -310,6 +310,80 @@ fn decode_pointer_segment(seg: &str) -> String {
     }
     let decoded = String::from_utf8_lossy(&bytes);
     decoded.replace("~1", "/").replace("~0", "~")
+}
+
+fn check_annotation_val(value: &TomlVal, path: &[String], depth: usize, ctx: &mut SchemaWalkCtx) {
+    if depth > MAX_SCHEMA_DEPTH {
+        ctx.issues.push(ManifestIssue {
+            file: CLOUD_MANIFEST_FILE.to_owned(),
+            path: path.join("."),
+            message: format!("Schema nesting exceeds maximum depth of {MAX_SCHEMA_DEPTH}."),
+        });
+        return;
+    }
+    match value {
+        TomlVal::Str(_) | TomlVal::Int(_) | TomlVal::Bool(_) => {}
+        TomlVal::Float(f) => {
+            if !f.is_finite() {
+                ctx.issues.push(ManifestIssue {
+                    file: CLOUD_MANIFEST_FILE.to_owned(),
+                    path: path.join("."),
+                    message: "Schema numbers must be finite JSON numbers.".to_owned(),
+                });
+            }
+        }
+        TomlVal::Datetime => {
+            ctx.issues.push(ManifestIssue {
+                file: CLOUD_MANIFEST_FILE.to_owned(),
+                path: path.join("."),
+                message: "Schema values must be plain JSON values.".to_owned(),
+            });
+        }
+        TomlVal::Array(items) => {
+            for (idx, item) in items.iter().enumerate() {
+                let mut child = path.to_vec();
+                child.push(idx.to_string());
+                check_annotation_val(item, &child, depth + 1, ctx);
+            }
+        }
+        TomlVal::Table(map) => {
+            for (k, v) in map {
+                let mut child = path.to_vec();
+                child.push(k.clone());
+                if REFUSED_DATASET_SCHEMA_KEYWORDS.contains(&k.as_str()) {
+                    ctx.issues.push(ManifestIssue {
+                        file: CLOUD_MANIFEST_FILE.to_owned(),
+                        path: child.join("."),
+                        message: format!(
+                            "{k} is refused in self-contained Dataset schemas (including annotations)."
+                        ),
+                    });
+                    continue;
+                }
+                if k == "$ref" {
+                    match v.as_str() {
+                        Some(reference) if reference.starts_with('#') => {
+                            ctx.refs.push(CollectedRef {
+                                reference: reference.to_owned(),
+                                ref_path: child,
+                            });
+                        }
+                        _ => {
+                            ctx.issues.push(ManifestIssue {
+                                file: CLOUD_MANIFEST_FILE.to_owned(),
+                                path: child.join("."),
+                                message:
+                                    "External or non-local $ref is refused in Dataset schemas (a schema is never fetched)."
+                                        .to_owned(),
+                            });
+                        }
+                    }
+                    continue;
+                }
+                check_annotation_val(v, &child, depth + 1, ctx);
+            }
+        }
+    }
 }
 
 fn check_finite_json_val(
@@ -844,7 +918,11 @@ fn check_dataset_schema_node(
         if !handled {
             let mut p = full.clone();
             p.push(k.clone());
-            check_finite_json_val(v, &p, depth + 1, &mut ctx.issues);
+            if matches!(k.as_str(), "const" | "default") {
+                check_finite_json_val(v, &p, depth + 1, &mut ctx.issues);
+            } else {
+                check_annotation_val(v, &p, depth + 1, ctx);
+            }
         }
     }
 }
@@ -1032,7 +1110,6 @@ struct CompiledDatasetState {
 /// emitted row) and evaluates rows in bounded O(fields + rules) memory.
 pub struct QualityEvaluator {
     has_checks: bool,
-    schema_compile_count: usize,
     datasets: BTreeMap<String, CompiledDatasetState>,
 }
 
@@ -1059,14 +1136,12 @@ impl QualityEvaluator {
             .unwrap_or_else(|| "default".to_owned());
 
         let mut compiled_map: BTreeMap<String, CompiledDatasetState> = BTreeMap::new();
-        let mut schema_compile_count = 0usize;
         let mut has_schema = false;
 
         for ds in datasets {
             let validator = match &ds.schema {
                 Some(schema_json) => {
                     has_schema = true;
-                    schema_compile_count += 1;
                     let built = jsonschema::draft202012::new(schema_json).map_err(|err| {
                         QualityCompileError::SchemaCompile {
                             dataset: ds.name.clone(),
@@ -1108,6 +1183,18 @@ impl QualityEvaluator {
                         fields: BTreeMap::new(),
                         rules: Vec::new(),
                     });
+            if let Some(field) = rule.field()
+                && !state.fields.contains_key(field)
+                && state.fields.len() < MOST_SUMMARIZED_FIELDS
+            {
+                state.fields.insert(
+                    field.to_owned(),
+                    FieldCounts {
+                        null_count: 0,
+                        empty_count: 0,
+                    },
+                );
+            }
             state.rules.push(RuleCounter {
                 spec: rule.clone(),
                 pass_count: 0,
@@ -1118,14 +1205,8 @@ impl QualityEvaluator {
         let has_checks = has_schema || !field_rules.is_empty();
         Ok(Self {
             has_checks,
-            schema_compile_count,
             datasets: compiled_map,
         })
-    }
-
-    /// Number of JSON Schema compilations performed (strictly once during `compile()`, `0` during `observe_row()`).
-    pub const fn schema_compile_count(&self) -> usize {
-        self.schema_compile_count
     }
 
     /// Whether any Dataset JSON Schema or `field_rules` check is active.
@@ -1133,21 +1214,32 @@ impl QualityEvaluator {
         self.has_checks
     }
 
+    /// Whether `name` matches a dataset registered in this evaluator.
+    pub fn has_dataset(&self, name: &str) -> bool {
+        self.datasets.contains_key(name)
+    }
+
     /// Evaluates one emitted JSON record streaming in memory without buffering the row.
     pub fn observe_row(&mut self, dataset_name: &str, row: &serde_json::Value) {
-        let state = self
-            .datasets
-            .entry(dataset_name.to_owned())
-            .or_insert_with(|| CompiledDatasetState {
-                name: dataset_name.to_owned(),
-                schema: None,
-                row_count: 0,
-                rejected_count: 0,
-                schema_rejected_count: 0,
-                fields: BTreeMap::new(),
-                rules: Vec::new(),
-            });
+        if !self.datasets.contains_key(dataset_name) {
+            self.datasets.insert(
+                dataset_name.to_owned(),
+                CompiledDatasetState {
+                    name: dataset_name.to_owned(),
+                    schema: None,
+                    row_count: 0,
+                    rejected_count: 0,
+                    schema_rejected_count: 0,
+                    fields: BTreeMap::new(),
+                    rules: Vec::new(),
+                },
+            );
+        }
+        let Some(state) = self.datasets.get_mut(dataset_name) else {
+            return;
+        };
 
+        let prev_rows = state.row_count;
         state.row_count += 1;
 
         let mut row_rejected = false;
@@ -1160,46 +1252,27 @@ impl QualityEvaluator {
 
         let obj = row.as_object();
 
-        // Track field-level null/empty counts for observed keys and rule-referenced fields.
-        let mut tracked_fields: BTreeSet<&str> = BTreeSet::new();
-        if let Some(map) = obj {
-            for k in map.keys() {
-                if state.fields.len() < MOST_SUMMARIZED_FIELDS || state.fields.contains_key(k) {
-                    tracked_fields.insert(k.as_str());
-                }
-            }
-        }
-        for rule in &state.rules {
-            if let Some(field) = rule.spec.field() {
-                tracked_fields.insert(field);
-            }
+        // Update all already-tracked fields in place with zero per-row allocations.
+        for (field_name, counts) in &mut state.fields {
+            update_field_counts(counts, obj.and_then(|m| m.get(field_name.as_str())));
         }
 
-        for field_name in tracked_fields {
-            if !state.fields.contains_key(field_name)
-                && state.fields.len() >= MOST_SUMMARIZED_FIELDS
-            {
-                continue;
-            }
-            let counts = state
-                .fields
-                .entry(field_name.to_owned())
-                .or_insert(FieldCounts {
-                    null_count: 0,
+        // Register newly observed keys (up to `MOST_SUMMARIZED_FIELDS`), counting all prior rows
+        // where the field was absent as null.
+        if let Some(map) = obj {
+            for (key, value) in map {
+                if state.fields.contains_key(key.as_str()) {
+                    continue;
+                }
+                if state.fields.len() >= MOST_SUMMARIZED_FIELDS {
+                    break;
+                }
+                let mut counts = FieldCounts {
+                    null_count: prev_rows,
                     empty_count: 0,
-                });
-            match obj.and_then(|m| m.get(field_name)) {
-                None | Some(serde_json::Value::Null) => counts.null_count += 1,
-                Some(serde_json::Value::String(s)) if s.trim().is_empty() => {
-                    counts.empty_count += 1;
-                }
-                Some(serde_json::Value::Array(arr)) if arr.is_empty() => {
-                    counts.empty_count += 1;
-                }
-                Some(serde_json::Value::Object(map)) if map.is_empty() => {
-                    counts.empty_count += 1;
-                }
-                Some(_) => {}
+                };
+                update_field_counts(&mut counts, Some(value));
+                state.fields.insert(key.clone(), counts);
             }
         }
 
@@ -1391,6 +1464,22 @@ impl QualityEvaluator {
     }
 }
 
+fn update_field_counts(counts: &mut FieldCounts, val: Option<&serde_json::Value>) {
+    match val {
+        None | Some(serde_json::Value::Null) => counts.null_count += 1,
+        Some(serde_json::Value::String(s)) if s.trim().is_empty() => {
+            counts.empty_count += 1;
+        }
+        Some(serde_json::Value::Array(arr)) if arr.is_empty() => {
+            counts.empty_count += 1;
+        }
+        Some(serde_json::Value::Object(map)) if map.is_empty() => {
+            counts.empty_count += 1;
+        }
+        Some(_) => {}
+    }
+}
+
 fn is_present_and_non_empty(val: Option<&serde_json::Value>) -> bool {
     match val {
         None | Some(serde_json::Value::Null) => false,
@@ -1453,17 +1542,15 @@ fn matches_iso_date(text: &str) -> bool {
     if !iso_date_regex().is_match(trimmed) {
         return false;
     }
-    let Some(date_part) = trimmed.get(0..10) else {
+    let (Some(year_s), Some(month_s), Some(day_s)) =
+        (trimmed.get(0..4), trimmed.get(5..7), trimmed.get(8..10))
+    else {
         return false;
     };
-    let parts: Vec<&str> = date_part.split('-').collect();
-    if parts.len() != 3 {
-        return false;
-    }
     let (Ok(year), Ok(month), Ok(day)) = (
-        parts[0].parse::<i32>(),
-        parts[1].parse::<u8>(),
-        parts[2].parse::<u8>(),
+        year_s.parse::<i32>(),
+        month_s.parse::<u8>(),
+        day_s.parse::<u8>(),
     ) else {
         return false;
     };

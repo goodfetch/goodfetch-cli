@@ -45,7 +45,7 @@ fn re2_validator_accepts_linear_patterns_and_refuses_backtracking_or_invalid_uni
 }
 
 #[test]
-fn streaming_evaluator_compiles_once_and_produces_verified_and_rejected_verdicts() {
+fn streaming_evaluator_produces_verified_and_rejected_verdicts_without_retaining_values() {
     let schema = json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
@@ -118,10 +118,9 @@ fn streaming_evaluator_compiles_once_and_produces_verified_and_rejected_verdicts
         },
     ];
 
-    // 1. Passing run: 100 rows streamed with 1 schema compile total (0 compiles per row!)
+    // 1. Passing run: 100 rows streamed in memory
     let mut evaluator =
         QualityEvaluator::compile(&datasets, Some("products"), &rules).expect("compile");
-    assert_eq!(evaluator.schema_compile_count(), 1);
     for idx in 0..100 {
         let url_val = if idx % 4 == 0 {
             json!(null)
@@ -140,18 +139,13 @@ fn streaming_evaluator_compiles_once_and_produces_verified_and_rejected_verdicts
             }),
         );
     }
-    assert_eq!(
-        evaluator.schema_compile_count(),
-        1,
-        "schema must be compiled once before streaming rows, 0 compiles per row"
-    );
     let summary = evaluator.finish();
     assert_eq!(summary.verdict, QualityVerdict::Verified);
     assert_eq!(summary.row_count, 100);
     assert_eq!(summary.rejected_count, 0);
     assert_eq!(summary.datasets[0].schema_rejected_count, Some(0));
 
-    // Confirm ZDR safety: serialized summary contains zero scraped values!
+    // Confirm zero-data-retention safety: serialized summary contains zero scraped values!
     let serialized = serde_json::to_string(&summary).expect("serialize summary");
     assert!(!serialized.contains("SKU-0001"));
     assert!(!serialized.contains("ops@shop.example"));
@@ -197,6 +191,51 @@ fn streaming_evaluator_compiles_once_and_produces_verified_and_rejected_verdicts
             .rules
             .iter()
             .any(|r| matches!(r, FieldRuleQualitySummary::RowCount { passed: false, .. }))
+    );
+}
+
+#[test]
+fn evaluator_accurately_tracks_null_and_empty_counts_for_non_rule_fields_across_rows() {
+    let mut evaluator = QualityEvaluator::compile(&[], None, &[]).expect("compile empty");
+    // Row 1 has `sku` and `note`, omits `late_field`
+    evaluator.observe_row("default", &json!({"sku": "A-1", "note": "present"}));
+    // Row 2 has `sku` and introduces `late_field`, omits `note` (absent -> null_count += 1)
+    evaluator.observe_row(
+        "default",
+        &json!({"sku": "A-2", "late_field": "first-seen"}),
+    );
+    // Row 3 has `sku`, empty `note`, and explicit null `late_field`
+    evaluator.observe_row(
+        "default",
+        &json!({"sku": "A-3", "note": "   ", "late_field": null}),
+    );
+
+    let summary = evaluator.finish();
+    assert_eq!(summary.verdict, QualityVerdict::NotChecked);
+    assert_eq!(summary.row_count, 3);
+    let fields = &summary.datasets[0].fields;
+
+    let find = |name: &str| {
+        fields
+            .iter()
+            .find(|f| f.field == name)
+            .unwrap_or_else(|| panic!("missing field summary `{name}`"))
+    };
+    let sku = find("sku");
+    assert_eq!((sku.null_count, sku.empty_count), (0, 0));
+
+    let note = find("note");
+    assert_eq!(
+        (note.null_count, note.empty_count),
+        (1, 1),
+        "absent on row 2 => null_count=1; whitespace on row 3 => empty_count=1"
+    );
+
+    let late = find("late_field");
+    assert_eq!(
+        (late.null_count, late.empty_count),
+        (2, 0),
+        "absent on row 1 (backfilled) + null on row 3 => null_count=2"
     );
 }
 

@@ -10,10 +10,9 @@ publish.workspace = true
 description = "Local Recipe execution, validation, scaffolding, and diagnostics for Goodfetch CLI."
 
 [dependencies]
+aho-corasick = "1.1.5"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "ws", "tokio", "query"] }
-base64.workspace = true
 clap.workspace = true
-futures-util = "0.3.34"
 getrandom.workspace = true
 goodfetch-core.workspace = true
 goodfetch-vault.workspace = true
@@ -23,16 +22,18 @@ reqwest.workspace = true
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+subtle = "2.6.1"
 tempfile.workspace = true
 thiserror.workspace = true
 time.workspace = true
-tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 toml_edit = "0.25.21"
 url = "2.5.9"
 uuid.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+futures-util = "0.3.34"
 tokio-tungstenite = { version = "0.29.0", default-features = false, features = ["connect", "handshake"] }
 
 [lints]

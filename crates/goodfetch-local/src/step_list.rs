@@ -7,7 +7,8 @@ use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::manifest::{CloudManifest, Product};
+use crate::field_rules::DataQualitySummary;
+use crate::manifest::{CloudManifest, Product, RawStepListFormat};
 
 /// Canonical step-list entry filename declared in `goodfetch-cloud.toml`.
 pub const STEPS_ENTRY_FILE: &str = "steps.json";
@@ -22,6 +23,11 @@ pub enum StepListError {
         "Step-list manifest (`entry = \"{STEPS_ENTRY_FILE}\"`) requires `format = \"{SUPPORTED_FORMAT_MAJOR}\"`."
     )]
     MissingFormat,
+
+    #[error(
+        "Step-list manifest `format` must be the string `\"{SUPPORTED_FORMAT_MAJOR}\"` (got {found_type})."
+    )]
+    InvalidFormatType { found_type: String },
 
     #[error(
         "Unsupported step-list format major `{found}` (this CLI supports format `{supported}`). Run `goodfetch upgrade` to install a newer version of Goodfetch CLI."
@@ -51,6 +57,7 @@ impl StepListError {
     pub const fn exit_code(&self) -> ExitCode {
         match self {
             Self::MissingFormat
+            | Self::InvalidFormatType { .. }
             | Self::UnsupportedFormatMajor { .. }
             | Self::MissingProduct
             | Self::MissingStepsFile { .. }
@@ -63,6 +70,7 @@ impl StepListError {
     pub const fn error_code(&self) -> &'static str {
         match self {
             Self::MissingFormat => "missing_format",
+            Self::InvalidFormatType { .. } => "invalid_format",
             Self::UnsupportedFormatMajor { .. } => "unsupported_format_major",
             Self::MissingProduct => "missing_product",
             Self::MissingStepsFile { .. } => "missing_steps_file",
@@ -81,6 +89,17 @@ pub struct StepListValidation {
     pub runnable_in_v1: bool,
 }
 
+/// Structured drift failure reported when a step-list target no longer matches the page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepListDriftFailure {
+    pub step_id: String,
+    pub target_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
 /// Execution context passed across the step-list dispatch seam.
 pub struct StepListRunContext {
     pub dir: PathBuf,
@@ -88,6 +107,12 @@ pub struct StepListRunContext {
     pub input_json: Option<serde_json::Value>,
     pub storage_dir: PathBuf,
     pub secrets: BTreeMap<String, SecretString>,
+    pub parent_env: BTreeMap<String, String>,
+    pub engine_url: Option<String>,
+    pub engine_token: Option<SecretString>,
+    pub engine_bin: Option<PathBuf>,
+    pub headed: bool,
+    pub proxy_profile: Option<String>,
     pub output_mode: OutputMode,
     pub timeout_seconds: Option<u64>,
 }
@@ -97,7 +122,12 @@ pub struct StepListRunContext {
 pub struct StepListRunOutcome {
     pub exit_code: u8,
     pub product: Product,
-    pub verdict: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quality: Option<DataQualitySummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step_runner_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drift: Option<StepListDriftFailure>,
 }
 
 /// Returns `true` when `manifest` declares a step-list Recipe (`entry = "steps.json"`).
@@ -115,6 +145,18 @@ pub fn check_format_major(format: Option<&str>) -> Result<(), StepListError> {
         Some(other) => Err(StepListError::UnsupportedFormatMajor {
             found: other.to_owned(),
             supported: SUPPORTED_FORMAT_MAJOR,
+        }),
+    }
+}
+
+/// Checks the raw parsed step-list `format` field, distinguishing missing `format`, non-string
+/// values (such as `format = 2`), and unsupported format major strings (such as `format = "2"`).
+pub fn check_raw_format_major(raw: &RawStepListFormat) -> Result<(), StepListError> {
+    match raw {
+        RawStepListFormat::Missing => Err(StepListError::MissingFormat),
+        RawStepListFormat::Str(s) => check_format_major(Some(s.as_str())),
+        RawStepListFormat::NonString(found_type) => Err(StepListError::InvalidFormatType {
+            found_type: found_type.clone(),
         }),
     }
 }

@@ -2,12 +2,13 @@ use std::collections::BTreeMap;
 
 use goodfetch_core::ExitCode;
 use goodfetch_local::manifest::{
-    CLOUD_MANIFEST_FILE, EMBEDDED_CLOUD_SCHEMA_JSON, MadeOf, Product, inspect_raw_step_list_header,
-    parse_toml_to_json, validate_cloud_json_against_schema, validate_recipe_manifests,
+    CLOUD_MANIFEST_FILE, CloudInputKind, EMBEDDED_CLOUD_SCHEMA_JSON, MadeOf, OutputLayout, Product,
+    RawStepListFormat, StopSignal, inspect_raw_step_list_header, parse_toml_to_json,
+    validate_cloud_json_against_schema, validate_recipe_manifests,
 };
 use goodfetch_local::step_list::{
-    StepListError, StepListRunContext, check_format_major, is_step_list, run_step_list,
-    validate_step_list,
+    StepListError, StepListRunContext, check_format_major, check_raw_format_major, is_step_list,
+    run_step_list, validate_step_list,
 };
 use serde::Deserialize;
 use tempfile::TempDir;
@@ -150,6 +151,167 @@ fn all_74_split_manifest_fixtures_match_expected_acceptance_and_refusal() {
 }
 
 #[test]
+fn manifest_enforces_unique_inputs_bounds_unconditional_schema_paths_and_annotation_refusals() {
+    // 1. Duplicate input names rejected
+    let dup_inputs = BTreeMap::from([(
+        CLOUD_MANIFEST_FILE.to_owned(),
+        r#"name = "dup-inputs"
+[[inputs]]
+name = "query"
+label = "Query"
+type = "text"
+
+[[inputs]]
+name = "query"
+label = "Query 2"
+type = "text"
+"#
+        .to_owned(),
+    )]);
+    let issues =
+        validate_recipe_manifests(&dup_inputs).expect_err("duplicate input name must fail");
+    assert!(
+        issues.iter().any(|i| i.path == "inputs.1.name"),
+        "expected inputs.1.name error, got: {issues:?}"
+    );
+
+    // 2. Out-of-bounds default/examples rejected (integer bounds, choice membership, url domain, text max_length)
+    let bad_bounds = BTreeMap::from([(
+        CLOUD_MANIFEST_FILE.to_owned(),
+        r#"name = "bad-bounds"
+[[inputs]]
+name = "limit"
+label = "Limit"
+type = "integer"
+minimum = 1
+maximum = 10
+default = 99
+
+[[inputs]]
+name = "mode"
+label = "Mode"
+type = "choice"
+choices = ["fast", "deep"]
+default = "turbo"
+
+[[inputs]]
+name = "target"
+label = "Target"
+type = "url"
+domains = ["example.com"]
+default = "https://other.test/page"
+
+[[inputs]]
+name = "note"
+label = "Note"
+type = "text"
+max_length = 4
+examples = ["too-long-example"]
+"#
+        .to_owned(),
+    )]);
+    let issues =
+        validate_recipe_manifests(&bad_bounds).expect_err("invalid input bounds must fail");
+    for expected in [
+        "inputs.0.default",
+        "inputs.1.default",
+        "inputs.2.default",
+        "inputs.3.examples.0",
+    ] {
+        assert!(
+            issues.iter().any(|i| i.path == expected),
+            "expected issue at `{expected}`, got: {issues:?}"
+        );
+    }
+
+    // 3. Unconditional JSON Schema pass reports schema-only issues WITH populated path even alongside earlier errors
+    let combined_errs = BTreeMap::from([(
+        CLOUD_MANIFEST_FILE.to_owned(),
+        r#"name = "INVALID_UPPERCASE"
+[[inputs]]
+name = "apiKey"
+label = "API Key"
+type = "secret"
+domains = ["api.example.com"]
+extra_forbidden_key = true
+"#
+        .to_owned(),
+    )]);
+    let issues =
+        validate_recipe_manifests(&combined_errs).expect_err("combined errors must both report");
+    assert!(issues.iter().any(|i| i.path == "name"));
+    assert!(
+        issues.iter().any(|i| i.path.starts_with("inputs.0")),
+        "schema-only error on inputs.0 must not be suppressed or have empty path: {issues:?}"
+    );
+
+    // 4. Hidden `$id` and external `$ref` inside Dataset Schema custom annotation objects are rejected
+    let hidden_id = BTreeMap::from([(
+        CLOUD_MANIFEST_FILE.to_owned(),
+        r#"name = "hidden-annotation"
+[[datasets]]
+name = "items"
+
+[datasets.schema]
+type = "object"
+[datasets.schema.x-embed]
+"$id" = "https://evil.test/schema"
+"#
+        .to_owned(),
+    )]);
+    let issues =
+        validate_recipe_manifests(&hidden_id).expect_err("hidden $id in annotation must fail");
+    assert!(
+        issues.iter().any(|i| i.path.contains("x-embed.$id")),
+        "expected hidden $id path, got: {issues:?}"
+    );
+
+    let hidden_ref = BTreeMap::from([(
+        CLOUD_MANIFEST_FILE.to_owned(),
+        r#"name = "hidden-ref"
+[[datasets]]
+name = "items"
+
+[datasets.schema]
+type = "object"
+[datasets.schema.x-meta]
+"$ref" = "https://evil.test/external.json"
+"#
+        .to_owned(),
+    )]);
+    let issues =
+        validate_recipe_manifests(&hidden_ref).expect_err("external $ref in annotation must fail");
+    assert!(
+        issues.iter().any(|i| i.path.contains("x-meta.$ref")),
+        "expected hidden $ref path, got: {issues:?}"
+    );
+
+    // 5. Typed enums (`StopSignal`, `OutputLayout`, `CloudInputKind`) parse cleanly
+    let typed_valid = BTreeMap::from([(
+        CLOUD_MANIFEST_FILE.to_owned(),
+        r#"name = "typed-valid"
+main = "index.js"
+
+[run]
+stop_signal = "SIGINT"
+output_layout = "files"
+
+[[inputs]]
+name = "apiPass"
+label = "Password"
+type = "secret_value"
+"#
+        .to_owned(),
+    )]);
+    let parsed = validate_recipe_manifests(&typed_valid).expect("valid typed manifest");
+    let cloud = parsed.cloud.expect("cloud");
+    let run = cloud.run.expect("run");
+    assert_eq!(run.stop_signal, Some(StopSignal::SigInt));
+    assert_eq!(run.output_layout, Some(OutputLayout::Files));
+    assert_eq!(cloud.inputs[0].kind, CloudInputKind::SecretValue);
+}
+
+#[test]
 fn product_discriminator_requires_engine_iff_declared_in_either_manifest() {
     let third_party = BTreeMap::from([(
         CLOUD_MANIFEST_FILE.to_owned(),
@@ -170,7 +332,7 @@ fn product_discriminator_requires_engine_iff_declared_in_either_manifest() {
 }
 
 #[test]
-fn step_list_format_major_check_directs_newer_majors_to_goodfetch_upgrade() {
+fn step_list_format_major_check_distinguishes_missing_non_string_and_newer_majors() {
     assert!(check_format_major(Some("1")).is_ok());
 
     let missing = check_format_major(None).expect_err("missing format fails");
@@ -183,10 +345,23 @@ fn step_list_format_major_check_directs_newer_majors_to_goodfetch_upgrade() {
         "error must instruct user to run goodfetch upgrade, got: {newer}"
     );
 
-    let header = inspect_raw_step_list_header(
+    let header_str = inspect_raw_step_list_header(
         "format = \"2\"\nproduct = \"foxhound\"\nentry = \"steps.json\"\n",
     );
-    assert_eq!(header, Some(Some("2".to_owned())));
+    assert_eq!(header_str, Some(RawStepListFormat::Str("2".to_owned())));
+
+    // Non-string `format = 2` reports InvalidFormatType instead of MissingFormat!
+    let header_int = inspect_raw_step_list_header(
+        "format = 2\nproduct = \"foxhound\"\nentry = \"steps.json\"\n",
+    );
+    assert_eq!(
+        header_int,
+        Some(RawStepListFormat::NonString("integer".to_owned()))
+    );
+    let int_err = check_raw_format_major(header_int.as_ref().expect("header"))
+        .expect_err("integer format must fail");
+    assert!(matches!(int_err, StepListError::InvalidFormatType { .. }));
+    assert_eq!(int_err.exit_code(), ExitCode::InvalidInput);
 }
 
 #[tokio::test]
@@ -215,6 +390,12 @@ async fn step_list_dispatch_seam_validates_format_and_stubs_execution_cleanly() 
         input_json: None,
         storage_dir: tmp.path().join("storage"),
         secrets: BTreeMap::new(),
+        parent_env: BTreeMap::new(),
+        engine_url: None,
+        engine_token: None,
+        engine_bin: None,
+        headed: false,
+        proxy_profile: None,
         output_mode: goodfetch_core::OutputMode::Json,
         timeout_seconds: None,
     })

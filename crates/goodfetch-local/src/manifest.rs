@@ -1,9 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fs;
+use std::io;
+use std::path::Path;
 use std::sync::OnceLock;
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use toml_edit::{DocumentMut, Item, Value};
+use url::Url;
 
 use crate::field_rules::validate_dataset_schema_toml;
 use crate::step_list::STEPS_ENTRY_FILE;
@@ -30,11 +34,9 @@ const MOST_RULES: usize = 100;
 const MOST_INPUTS: usize = 100;
 const MOST_ACCESS_ITEMS: usize = 100;
 const RULE_FORMATS: [&str; 5] = ["number", "integer", "date", "url", "email"];
-const STOP_SIGNALS: [&str; 6] = [
-    "SIGTERM", "SIGINT", "SIGQUIT", "SIGHUP", "SIGUSR1", "SIGUSR2",
-];
-const OUTPUT_LAYOUTS: [&str; 2] = ["files", "crawlee"];
 const RUNTIMES: [&str; 3] = ["node", "python", "rust"];
+const MIN_SAFE_JSON_INT: i64 = -9_007_199_254_740_991;
+const MAX_SAFE_JSON_INT: i64 = 9_007_199_254_740_991;
 
 /// Engine Product declared by a Recipe manifest (`"collie"` or `"foxhound"`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -198,14 +200,213 @@ pub struct CloudRuntime {
     pub version: Option<String>,
 }
 
+/// Supported POSIX graceful stop signals declared in `[run].stop_signal`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StopSignal {
+    #[serde(rename = "SIGTERM")]
+    SigTerm,
+    #[serde(rename = "SIGINT")]
+    SigInt,
+    #[serde(rename = "SIGQUIT")]
+    SigQuit,
+    #[serde(rename = "SIGHUP")]
+    SigHup,
+    #[serde(rename = "SIGUSR1")]
+    SigUsr1,
+    #[serde(rename = "SIGUSR2")]
+    SigUsr2,
+}
+
+impl StopSignal {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "SIGTERM" => Some(Self::SigTerm),
+            "SIGINT" => Some(Self::SigInt),
+            "SIGQUIT" => Some(Self::SigQuit),
+            "SIGHUP" => Some(Self::SigHup),
+            "SIGUSR1" => Some(Self::SigUsr1),
+            "SIGUSR2" => Some(Self::SigUsr2),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SigTerm => "SIGTERM",
+            Self::SigInt => "SIGINT",
+            Self::SigQuit => "SIGQUIT",
+            Self::SigHup => "SIGHUP",
+            Self::SigUsr1 => "SIGUSR1",
+            Self::SigUsr2 => "SIGUSR2",
+        }
+    }
+
+    /// Short POSIX signal name suitable for `kill -s <NAME>` (e.g. `TERM`, `INT`).
+    pub const fn kill_signal_name(self) -> &'static str {
+        match self {
+            Self::SigTerm => "TERM",
+            Self::SigInt => "INT",
+            Self::SigQuit => "QUIT",
+            Self::SigHup => "HUP",
+            Self::SigUsr1 => "USR1",
+            Self::SigUsr2 => "USR2",
+        }
+    }
+}
+
+/// Supported dataset output layout modes declared in `[run].output_layout`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OutputLayout {
+    Files,
+    Crawlee,
+}
+
+impl OutputLayout {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "files" => Some(Self::Files),
+            "crawlee" => Some(Self::Crawlee),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Files => "files",
+            Self::Crawlee => "crawlee",
+        }
+    }
+}
+
+/// Supported typed input kinds declared in `[[inputs]].type`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloudInputKind {
+    Text,
+    Url,
+    Integer,
+    Number,
+    Boolean,
+    Choice,
+    List,
+    Secret,
+    SecretValue,
+}
+
+impl CloudInputKind {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "text" => Some(Self::Text),
+            "url" => Some(Self::Url),
+            "integer" => Some(Self::Integer),
+            "number" => Some(Self::Number),
+            "boolean" => Some(Self::Boolean),
+            "choice" => Some(Self::Choice),
+            "list" => Some(Self::List),
+            "secret" => Some(Self::Secret),
+            "secret_value" => Some(Self::SecretValue),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Url => "url",
+            Self::Integer => "integer",
+            Self::Number => "number",
+            Self::Boolean => "boolean",
+            Self::Choice => "choice",
+            Self::List => "list",
+            Self::Secret => "secret",
+            Self::SecretValue => "secret_value",
+        }
+    }
+}
+
+/// Raw `format` header observed in a step-list manifest (`entry = "steps.json"`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RawStepListFormat {
+    Missing,
+    Str(String),
+    NonString(String),
+}
+
+/// Manifest files loaded from a Recipe directory on disk.
+#[derive(Debug, Clone)]
+pub struct LoadedManifestFiles {
+    pub files: BTreeMap<String, String>,
+    pub has_recipe: bool,
+    pub has_cloud: bool,
+    pub has_input_schema: bool,
+    pub step_list_header: Option<RawStepListFormat>,
+}
+
+/// Loads `goodfetch-recipe.toml`, `goodfetch-cloud.toml`, and `input.schema.json` from `dir`
+/// along with any pre-checked step-list `format` header.
+pub fn load_manifest_files(dir: &Path) -> io::Result<LoadedManifestFiles> {
+    let mut files = BTreeMap::new();
+    let recipe_path = dir.join(RECIPE_MANIFEST_FILE);
+    let cloud_path = dir.join(CLOUD_MANIFEST_FILE);
+    let input_schema_path = dir.join(INPUT_SCHEMA_FILE);
+
+    let has_recipe = recipe_path.is_file();
+    if has_recipe {
+        files.insert(
+            RECIPE_MANIFEST_FILE.to_owned(),
+            fs::read_to_string(&recipe_path)?,
+        );
+    }
+
+    let has_cloud = cloud_path.is_file();
+    let mut step_list_header = None;
+    if has_cloud {
+        let raw_cloud = fs::read_to_string(&cloud_path)?;
+        step_list_header = inspect_raw_step_list_header(&raw_cloud);
+        files.insert(CLOUD_MANIFEST_FILE.to_owned(), raw_cloud);
+    }
+
+    let has_input_schema = input_schema_path.is_file();
+    if has_input_schema {
+        files.insert(
+            INPUT_SCHEMA_FILE.to_owned(),
+            fs::read_to_string(&input_schema_path)?,
+        );
+    }
+
+    Ok(LoadedManifestFiles {
+        files,
+        has_recipe,
+        has_cloud,
+        has_input_schema,
+        step_list_header,
+    })
+}
+
+/// Formats one or more manifest validation issues into a single human-readable diagnostic string.
+pub fn format_manifest_issues(issues: &[ManifestIssue]) -> String {
+    issues
+        .iter()
+        .map(|i| {
+            if i.path.is_empty() {
+                format!("{}: {}", i.file, i.message)
+            } else {
+                format!("{}:{}: {}", i.file, i.path, i.message)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 /// Declared `[run]` table in `goodfetch-cloud.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CloudRun {
     pub memory_mib: Option<u32>,
     pub max_duration_seconds: Option<u64>,
     pub restart: Option<bool>,
-    pub stop_signal: Option<String>,
-    pub output_layout: Option<String>,
+    pub stop_signal: Option<StopSignal>,
+    pub output_layout: Option<OutputLayout>,
 }
 
 /// Declared `[access]` table in `goodfetch-cloud.toml`.
@@ -225,7 +426,7 @@ pub struct CloudAccess {
 pub struct CloudInputDecl {
     pub name: String,
     pub label: String,
-    pub kind: String,
+    pub kind: CloudInputKind,
     pub required: bool,
     pub domains: Vec<String>,
 }
@@ -291,7 +492,21 @@ impl SplitManifests {
                 }
             }
             for input in &cloud.inputs {
-                if input.kind == "secret" {
+                if input.kind == CloudInputKind::Secret {
+                    names.insert(input.name.clone());
+                }
+            }
+        }
+        names.into_iter().collect()
+    }
+
+    /// Collects all unique `secret_value` input field names declared in `goodfetch-cloud.toml`
+    /// so their supplied input values are masked in captured Run logs.
+    pub fn secret_value_input_names(&self) -> Vec<String> {
+        let mut names = BTreeSet::new();
+        if let Some(cloud) = &self.cloud {
+            for input in &cloud.inputs {
+                if input.kind == CloudInputKind::SecretValue {
                     names.insert(input.name.clone());
                 }
             }
@@ -321,6 +536,18 @@ pub(crate) enum TomlVal {
 }
 
 impl TomlVal {
+    pub(crate) const fn kind_label(&self) -> &'static str {
+        match self {
+            Self::Str(_) => "string",
+            Self::Int(_) => "integer",
+            Self::Float(_) => "float",
+            Self::Bool(_) => "boolean",
+            Self::Datetime => "datetime",
+            Self::Array(_) => "array",
+            Self::Table(_) => "table",
+        }
+    }
+
     pub(crate) fn as_str(&self) -> Option<&str> {
         match self {
             Self::Str(s) => Some(s.as_str()),
@@ -456,18 +683,19 @@ pub fn parse_toml_to_json(source: &str) -> Result<serde_json::Value, String> {
 }
 
 /// Inspects raw `goodfetch-cloud.toml` TOML before full schema validation to detect step-list
-/// manifests (`entry = "steps.json"`) and return their raw `format` string (if any).
+/// manifests (`entry = "steps.json"`) and return their raw `format` field representation.
 ///
-/// Returns `Some(format)` when `entry = "steps.json"` is present, or `None` otherwise.
-pub fn inspect_raw_step_list_header(cloud_toml: &str) -> Option<Option<String>> {
+/// Returns `Some(RawStepListFormat)` when `entry = "steps.json"` is present, or `None` otherwise.
+pub fn inspect_raw_step_list_header(cloud_toml: &str) -> Option<RawStepListFormat> {
     let table = parse_toml_table(cloud_toml).ok()?;
     if table.get("entry").and_then(TomlVal::as_str) != Some(STEPS_ENTRY_FILE) {
         return None;
     }
-    let format = table
-        .get("format")
-        .and_then(TomlVal::as_str)
-        .map(str::to_owned);
+    let format = match table.get("format") {
+        None => RawStepListFormat::Missing,
+        Some(TomlVal::Str(s)) => RawStepListFormat::Str(s.clone()),
+        Some(other) => RawStepListFormat::NonString(other.kind_label().to_owned()),
+    };
     Some(format)
 }
 
@@ -490,16 +718,49 @@ fn cloud_schema_validator() -> Result<&'static jsonschema::Validator, String> {
 /// Validates a JSON representation of `goodfetch-cloud.toml` directly against the embedded
 /// Draft 2020-12 `goodfetch-cloud.schema.json` (compiled once offline).
 pub fn validate_cloud_json_against_schema(value: &serde_json::Value) -> Result<(), Vec<String>> {
-    let validator = cloud_schema_validator().map_err(|err| vec![err])?;
-    let errors: Vec<String> = validator
+    match validate_cloud_json_against_schema_structured(value) {
+        Ok(()) => Ok(()),
+        Err(errs) => Err(errs
+            .into_iter()
+            .map(|(path, msg)| {
+                if path.is_empty() {
+                    format!(": {msg}")
+                } else {
+                    format!("/{}: {msg}", path.replace('.', "/"))
+                }
+            })
+            .collect()),
+    }
+}
+
+fn validate_cloud_json_against_schema_structured(
+    value: &serde_json::Value,
+) -> Result<(), Vec<(String, String)>> {
+    let validator = cloud_schema_validator().map_err(|err| vec![(String::new(), err)])?;
+    let errors: Vec<(String, String)> = validator
         .iter_errors(value)
-        .map(|err| format!("{}: {err}", err.instance_path()))
+        .map(|err| {
+            let dot_path = json_pointer_to_dot_path(&err.instance_path().to_string());
+            (dot_path, err.to_string())
+        })
         .collect();
     if errors.is_empty() {
         Ok(())
     } else {
         Err(errors)
     }
+}
+
+fn json_pointer_to_dot_path(pointer: &str) -> String {
+    let trimmed = pointer.trim_start_matches('/');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    trimmed
+        .split('/')
+        .map(|seg| seg.replace("~1", "/").replace("~0", "~"))
+        .collect::<Vec<_>>()
+        .join(".")
 }
 
 fn push_issue(
@@ -1176,6 +1437,29 @@ fn parse_cloud_access(val: &TomlVal, issues: &mut Vec<ManifestIssue>) -> CloudAc
     }
 }
 
+fn validate_http_url_against_domains(raw: &str, domains: &[String]) -> Result<(), String> {
+    let parsed = Url::parse(raw).map_err(|_| "must be a valid http(s) URL.".to_owned())?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("URL must use http or https scheme.".to_owned());
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err("URL must include a host.".to_owned());
+    };
+    if !domains.is_empty() {
+        let host_lower = host.to_ascii_lowercase();
+        let allowed = domains
+            .iter()
+            .any(|d| host_lower == *d || host_lower.ends_with(&format!(".{d}")));
+        if !allowed {
+            return Err(format!(
+                "URL host `{host_lower}` is not within declared domains ({}).",
+                domains.join(", ")
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn parse_cloud_inputs(val: &TomlVal, issues: &mut Vec<ManifestIssue>) -> Vec<CloudInputDecl> {
     let Some(arr) = val.as_array() else {
         push_issue(
@@ -1196,6 +1480,7 @@ fn parse_cloud_inputs(val: &TomlVal, issues: &mut Vec<ManifestIssue>) -> Vec<Clo
         return Vec::new();
     }
     let mut out = Vec::with_capacity(arr.len());
+    let mut seen_names = HashSet::new();
     for (idx, item) in arr.iter().enumerate() {
         let idx_str = idx.to_string();
         let Some(tbl) = item.as_table() else {
@@ -1208,7 +1493,17 @@ fn parse_cloud_inputs(val: &TomlVal, issues: &mut Vec<ManifestIssue>) -> Vec<Clo
             continue;
         };
         let name = match tbl.get("name").and_then(TomlVal::as_str) {
-            Some(n) if is_valid_input_field_name(n) => n.to_owned(),
+            Some(n) if is_valid_input_field_name(n) => {
+                if !seen_names.insert(n.to_owned()) {
+                    push_issue(
+                        issues,
+                        CLOUD_MANIFEST_FILE,
+                        &["inputs", idx_str.as_str(), "name"],
+                        format!("Duplicate input name `{n}`."),
+                    );
+                }
+                n.to_owned()
+            }
             _ => {
                 push_issue(
                     issues,
@@ -1231,12 +1526,13 @@ fn parse_cloud_inputs(val: &TomlVal, issues: &mut Vec<ManifestIssue>) -> Vec<Clo
                 continue;
             }
         };
-        let kind = match tbl.get("type").and_then(TomlVal::as_str) {
-            Some(
-                k @ ("text" | "url" | "integer" | "number" | "boolean" | "choice" | "list"
-                | "secret" | "secret_value"),
-            ) => k.to_owned(),
-            _ => {
+        let kind = match tbl
+            .get("type")
+            .and_then(TomlVal::as_str)
+            .and_then(CloudInputKind::parse)
+        {
+            Some(k) => k,
+            None => {
                 push_issue(
                     issues,
                     CLOUD_MANIFEST_FILE,
@@ -1274,7 +1570,7 @@ fn parse_cloud_inputs(val: &TomlVal, issues: &mut Vec<ManifestIssue>) -> Vec<Clo
                     "domains must contain 1..=20 host names.",
                 ),
             }
-        } else if kind == "secret" {
+        } else if kind == CloudInputKind::Secret {
             push_issue(
                 issues,
                 CLOUD_MANIFEST_FILE,
@@ -1282,6 +1578,9 @@ fn parse_cloud_inputs(val: &TomlVal, issues: &mut Vec<ManifestIssue>) -> Vec<Clo
                 "secret input requires domains.",
             );
         }
+
+        validate_cloud_input_bounds(tbl, kind, &idx_str, &domains, issues);
+
         out.push(CloudInputDecl {
             name,
             label,
@@ -1291,6 +1590,512 @@ fn parse_cloud_inputs(val: &TomlVal, issues: &mut Vec<ManifestIssue>) -> Vec<Clo
         });
     }
     out
+}
+
+fn validate_cloud_input_bounds(
+    tbl: &BTreeMap<String, TomlVal>,
+    kind: CloudInputKind,
+    idx_str: &str,
+    domains: &[String],
+    issues: &mut Vec<ManifestIssue>,
+) {
+    match kind {
+        CloudInputKind::Text => {
+            let max_length = tbl.get("max_length").and_then(|v| match v.as_int() {
+                Some(n) if (1..=10_000).contains(&n) => usize::try_from(n).ok(),
+                _ => {
+                    push_issue(
+                        issues,
+                        CLOUD_MANIFEST_FILE,
+                        &["inputs", idx_str, "max_length"],
+                        "max_length must be an integer in 1..=10000.",
+                    );
+                    None
+                }
+            });
+            let limit = max_length.unwrap_or(10_000);
+            if let Some(def) = tbl.get("default") {
+                match def.as_str() {
+                    Some(s) if s.chars().count() <= limit => {}
+                    Some(_) => push_issue(
+                        issues,
+                        CLOUD_MANIFEST_FILE,
+                        &["inputs", idx_str, "default"],
+                        format!("default exceeds maximum length of {limit}."),
+                    ),
+                    None => push_issue(
+                        issues,
+                        CLOUD_MANIFEST_FILE,
+                        &["inputs", idx_str, "default"],
+                        "text input default must be a string.",
+                    ),
+                }
+            }
+            if let Some(ex) = tbl.get("examples") {
+                match ex.as_array() {
+                    Some(items) if items.len() <= 5 => {
+                        for (e_idx, item) in items.iter().enumerate() {
+                            let e_str = e_idx.to_string();
+                            match item.as_str() {
+                                Some(s) if s.chars().count() <= limit => {}
+                                Some(_) => push_issue(
+                                    issues,
+                                    CLOUD_MANIFEST_FILE,
+                                    &["inputs", idx_str, "examples", e_str.as_str()],
+                                    format!("example exceeds maximum length of {limit}."),
+                                ),
+                                None => push_issue(
+                                    issues,
+                                    CLOUD_MANIFEST_FILE,
+                                    &["inputs", idx_str, "examples", e_str.as_str()],
+                                    "text input examples must be strings.",
+                                ),
+                            }
+                        }
+                    }
+                    _ => push_issue(
+                        issues,
+                        CLOUD_MANIFEST_FILE,
+                        &["inputs", idx_str, "examples"],
+                        "examples must be an array of at most 5 items.",
+                    ),
+                }
+            }
+        }
+        CloudInputKind::Url => {
+            if let Some(def) = tbl.get("default") {
+                match def.as_str() {
+                    Some(raw) => {
+                        if let Err(msg) = validate_http_url_against_domains(raw, domains) {
+                            push_issue(
+                                issues,
+                                CLOUD_MANIFEST_FILE,
+                                &["inputs", idx_str, "default"],
+                                format!("default {msg}"),
+                            );
+                        }
+                    }
+                    None => push_issue(
+                        issues,
+                        CLOUD_MANIFEST_FILE,
+                        &["inputs", idx_str, "default"],
+                        "url input default must be a string.",
+                    ),
+                }
+            }
+            if let Some(ex) = tbl.get("examples") {
+                match ex.as_array() {
+                    Some(items) if items.len() <= 5 => {
+                        for (e_idx, item) in items.iter().enumerate() {
+                            let e_str = e_idx.to_string();
+                            match item.as_str() {
+                                Some(raw) => {
+                                    if let Err(msg) =
+                                        validate_http_url_against_domains(raw, domains)
+                                    {
+                                        push_issue(
+                                            issues,
+                                            CLOUD_MANIFEST_FILE,
+                                            &["inputs", idx_str, "examples", e_str.as_str()],
+                                            format!("example {msg}"),
+                                        );
+                                    }
+                                }
+                                None => push_issue(
+                                    issues,
+                                    CLOUD_MANIFEST_FILE,
+                                    &["inputs", idx_str, "examples", e_str.as_str()],
+                                    "url input examples must be strings.",
+                                ),
+                            }
+                        }
+                    }
+                    _ => push_issue(
+                        issues,
+                        CLOUD_MANIFEST_FILE,
+                        &["inputs", idx_str, "examples"],
+                        "examples must be an array of at most 5 items.",
+                    ),
+                }
+            }
+        }
+        CloudInputKind::Integer => {
+            let minimum = tbl.get("minimum").and_then(|v| match v.as_int() {
+                Some(n) if (MIN_SAFE_JSON_INT..=MAX_SAFE_JSON_INT).contains(&n) => Some(n),
+                _ => {
+                    push_issue(
+                        issues,
+                        CLOUD_MANIFEST_FILE,
+                        &["inputs", idx_str, "minimum"],
+                        "integer input minimum must be a safe JSON integer.",
+                    );
+                    None
+                }
+            });
+            let maximum = tbl.get("maximum").and_then(|v| match v.as_int() {
+                Some(n) if (MIN_SAFE_JSON_INT..=MAX_SAFE_JSON_INT).contains(&n) => Some(n),
+                _ => {
+                    push_issue(
+                        issues,
+                        CLOUD_MANIFEST_FILE,
+                        &["inputs", idx_str, "maximum"],
+                        "integer input maximum must be a safe JSON integer.",
+                    );
+                    None
+                }
+            });
+            if let (Some(lo), Some(hi)) = (minimum, maximum)
+                && lo > hi
+            {
+                push_issue(
+                    issues,
+                    CLOUD_MANIFEST_FILE,
+                    &["inputs", idx_str, "minimum"],
+                    "minimum must not exceed maximum.",
+                );
+            }
+            if let Some(def) = tbl.get("default") {
+                match def.as_int() {
+                    Some(n)
+                        if (MIN_SAFE_JSON_INT..=MAX_SAFE_JSON_INT).contains(&n)
+                            && minimum.is_none_or(|lo| n >= lo)
+                            && maximum.is_none_or(|hi| n <= hi) => {}
+                    Some(_) => push_issue(
+                        issues,
+                        CLOUD_MANIFEST_FILE,
+                        &["inputs", idx_str, "default"],
+                        "integer default is out of declared minimum/maximum bounds.",
+                    ),
+                    None => push_issue(
+                        issues,
+                        CLOUD_MANIFEST_FILE,
+                        &["inputs", idx_str, "default"],
+                        "integer input default must be an integer.",
+                    ),
+                }
+            }
+            if let Some(ex) = tbl.get("examples") {
+                match ex.as_array() {
+                    Some(items) if items.len() <= 5 => {
+                        for (e_idx, item) in items.iter().enumerate() {
+                            let e_str = e_idx.to_string();
+                            match item.as_int() {
+                                Some(n)
+                                    if (MIN_SAFE_JSON_INT..=MAX_SAFE_JSON_INT).contains(&n)
+                                        && minimum.is_none_or(|lo| n >= lo)
+                                        && maximum.is_none_or(|hi| n <= hi) => {}
+                                Some(_) => push_issue(
+                                    issues,
+                                    CLOUD_MANIFEST_FILE,
+                                    &["inputs", idx_str, "examples", e_str.as_str()],
+                                    "integer example is out of declared minimum/maximum bounds.",
+                                ),
+                                None => push_issue(
+                                    issues,
+                                    CLOUD_MANIFEST_FILE,
+                                    &["inputs", idx_str, "examples", e_str.as_str()],
+                                    "integer input examples must be integers.",
+                                ),
+                            }
+                        }
+                    }
+                    _ => push_issue(
+                        issues,
+                        CLOUD_MANIFEST_FILE,
+                        &["inputs", idx_str, "examples"],
+                        "examples must be an array of at most 5 items.",
+                    ),
+                }
+            }
+        }
+        CloudInputKind::Number => {
+            let minimum = tbl.get("minimum").and_then(|v| match v.as_finite_number() {
+                Some(n) => Some(n),
+                None => {
+                    push_issue(
+                        issues,
+                        CLOUD_MANIFEST_FILE,
+                        &["inputs", idx_str, "minimum"],
+                        "number input minimum must be a finite number.",
+                    );
+                    None
+                }
+            });
+            let maximum = tbl.get("maximum").and_then(|v| match v.as_finite_number() {
+                Some(n) => Some(n),
+                None => {
+                    push_issue(
+                        issues,
+                        CLOUD_MANIFEST_FILE,
+                        &["inputs", idx_str, "maximum"],
+                        "number input maximum must be a finite number.",
+                    );
+                    None
+                }
+            });
+            if let (Some(lo), Some(hi)) = (minimum, maximum)
+                && lo > hi
+            {
+                push_issue(
+                    issues,
+                    CLOUD_MANIFEST_FILE,
+                    &["inputs", idx_str, "minimum"],
+                    "minimum must not exceed maximum.",
+                );
+            }
+            if let Some(def) = tbl.get("default") {
+                match def.as_finite_number() {
+                    Some(n)
+                        if minimum.is_none_or(|lo| n >= lo) && maximum.is_none_or(|hi| n <= hi) => {
+                    }
+                    Some(_) => push_issue(
+                        issues,
+                        CLOUD_MANIFEST_FILE,
+                        &["inputs", idx_str, "default"],
+                        "number default is out of declared minimum/maximum bounds.",
+                    ),
+                    None => push_issue(
+                        issues,
+                        CLOUD_MANIFEST_FILE,
+                        &["inputs", idx_str, "default"],
+                        "number input default must be a finite number.",
+                    ),
+                }
+            }
+            if let Some(ex) = tbl.get("examples") {
+                match ex.as_array() {
+                    Some(items) if items.len() <= 5 => {
+                        for (e_idx, item) in items.iter().enumerate() {
+                            let e_str = e_idx.to_string();
+                            match item.as_finite_number() {
+                                Some(n)
+                                    if minimum.is_none_or(|lo| n >= lo)
+                                        && maximum.is_none_or(|hi| n <= hi) => {}
+                                Some(_) => push_issue(
+                                    issues,
+                                    CLOUD_MANIFEST_FILE,
+                                    &["inputs", idx_str, "examples", e_str.as_str()],
+                                    "number example is out of declared minimum/maximum bounds.",
+                                ),
+                                None => push_issue(
+                                    issues,
+                                    CLOUD_MANIFEST_FILE,
+                                    &["inputs", idx_str, "examples", e_str.as_str()],
+                                    "number input examples must be finite numbers.",
+                                ),
+                            }
+                        }
+                    }
+                    _ => push_issue(
+                        issues,
+                        CLOUD_MANIFEST_FILE,
+                        &["inputs", idx_str, "examples"],
+                        "examples must be an array of at most 5 items.",
+                    ),
+                }
+            }
+        }
+        CloudInputKind::Boolean => {
+            if let Some(def) = tbl.get("default")
+                && def.as_bool().is_none()
+            {
+                push_issue(
+                    issues,
+                    CLOUD_MANIFEST_FILE,
+                    &["inputs", idx_str, "default"],
+                    "boolean input default must be a boolean.",
+                );
+            }
+        }
+        CloudInputKind::Choice => {
+            let mut choices = Vec::new();
+            match tbl.get("choices").and_then(TomlVal::as_array) {
+                Some(items) if !items.is_empty() && items.len() <= 50 => {
+                    for (c_idx, item) in items.iter().enumerate() {
+                        let c_str = c_idx.to_string();
+                        match item.as_str() {
+                            Some(s) if !s.is_empty() && s.len() <= 100 => {
+                                choices.push(s.to_owned())
+                            }
+                            _ => push_issue(
+                                issues,
+                                CLOUD_MANIFEST_FILE,
+                                &["inputs", idx_str, "choices", c_str.as_str()],
+                                "choice entries must be non-empty strings (<= 100 chars).",
+                            ),
+                        }
+                    }
+                }
+                _ => push_issue(
+                    issues,
+                    CLOUD_MANIFEST_FILE,
+                    &["inputs", idx_str, "choices"],
+                    "choice input requires 1..=50 non-empty string choices.",
+                ),
+            }
+            if let Some(def) = tbl.get("default") {
+                match def.as_str() {
+                    Some(s) if choices.iter().any(|c| c == s) => {}
+                    Some(_) => push_issue(
+                        issues,
+                        CLOUD_MANIFEST_FILE,
+                        &["inputs", idx_str, "default"],
+                        "choice default must be one of the declared choices.",
+                    ),
+                    None => push_issue(
+                        issues,
+                        CLOUD_MANIFEST_FILE,
+                        &["inputs", idx_str, "default"],
+                        "choice input default must be a string.",
+                    ),
+                }
+            }
+            if let Some(ex) = tbl.get("examples") {
+                match ex.as_array() {
+                    Some(items) if items.len() <= 5 => {
+                        for (e_idx, item) in items.iter().enumerate() {
+                            let e_str = e_idx.to_string();
+                            match item.as_str() {
+                                Some(s) if choices.iter().any(|c| c == s) => {}
+                                Some(_) => push_issue(
+                                    issues,
+                                    CLOUD_MANIFEST_FILE,
+                                    &["inputs", idx_str, "examples", e_str.as_str()],
+                                    "choice example must be one of the declared choices.",
+                                ),
+                                None => push_issue(
+                                    issues,
+                                    CLOUD_MANIFEST_FILE,
+                                    &["inputs", idx_str, "examples", e_str.as_str()],
+                                    "choice input examples must be strings.",
+                                ),
+                            }
+                        }
+                    }
+                    _ => push_issue(
+                        issues,
+                        CLOUD_MANIFEST_FILE,
+                        &["inputs", idx_str, "examples"],
+                        "examples must be an array of at most 5 items.",
+                    ),
+                }
+            }
+        }
+        CloudInputKind::List => {
+            if let Some(def) = tbl.get("default") {
+                match def.as_array() {
+                    Some(items) if items.len() <= 1000 => {
+                        for (d_idx, item) in items.iter().enumerate() {
+                            let d_str = d_idx.to_string();
+                            match item.as_str() {
+                                Some(s) if s.chars().count() <= 10_000 => {
+                                    if !domains.is_empty()
+                                        && let Err(msg) =
+                                            validate_http_url_against_domains(s, domains)
+                                    {
+                                        push_issue(
+                                            issues,
+                                            CLOUD_MANIFEST_FILE,
+                                            &["inputs", idx_str, "default", d_str.as_str()],
+                                            format!("default item {msg}"),
+                                        );
+                                    }
+                                }
+                                _ => push_issue(
+                                    issues,
+                                    CLOUD_MANIFEST_FILE,
+                                    &["inputs", idx_str, "default", d_str.as_str()],
+                                    "list default entries must be strings (<= 10000 chars).",
+                                ),
+                            }
+                        }
+                    }
+                    _ => push_issue(
+                        issues,
+                        CLOUD_MANIFEST_FILE,
+                        &["inputs", idx_str, "default"],
+                        "list default must be an array of at most 1000 strings.",
+                    ),
+                }
+            }
+            if let Some(ex) = tbl.get("examples") {
+                match ex.as_array() {
+                    Some(outer) if outer.len() <= 5 => {
+                        for (e_idx, sub) in outer.iter().enumerate() {
+                            let e_str = e_idx.to_string();
+                            match sub.as_array() {
+                                Some(items) if items.len() <= 20 => {
+                                    for (s_idx, item) in items.iter().enumerate() {
+                                        let s_str = s_idx.to_string();
+                                        match item.as_str() {
+                                            Some(s) if s.chars().count() <= 10_000 => {
+                                                if !domains.is_empty()
+                                                    && let Err(msg) =
+                                                        validate_http_url_against_domains(
+                                                            s, domains,
+                                                        )
+                                                {
+                                                    push_issue(
+                                                        issues,
+                                                        CLOUD_MANIFEST_FILE,
+                                                        &[
+                                                            "inputs",
+                                                            idx_str,
+                                                            "examples",
+                                                            e_str.as_str(),
+                                                            s_str.as_str(),
+                                                        ],
+                                                        format!("example item {msg}"),
+                                                    );
+                                                }
+                                            }
+                                            _ => push_issue(
+                                                issues,
+                                                CLOUD_MANIFEST_FILE,
+                                                &[
+                                                    "inputs",
+                                                    idx_str,
+                                                    "examples",
+                                                    e_str.as_str(),
+                                                    s_str.as_str(),
+                                                ],
+                                                "list example entries must be strings (<= 10000 chars).",
+                                            ),
+                                        }
+                                    }
+                                }
+                                _ => push_issue(
+                                    issues,
+                                    CLOUD_MANIFEST_FILE,
+                                    &["inputs", idx_str, "examples", e_str.as_str()],
+                                    "list example must be an array of at most 20 strings.",
+                                ),
+                            }
+                        }
+                    }
+                    _ => push_issue(
+                        issues,
+                        CLOUD_MANIFEST_FILE,
+                        &["inputs", idx_str, "examples"],
+                        "examples must be an array of at most 5 items.",
+                    ),
+                }
+            }
+        }
+        CloudInputKind::Secret => {}
+        CloudInputKind::SecretValue => {
+            if let Some(v) = tbl.get("max_length")
+                && !v.as_int().is_some_and(|n| (1..=10_000).contains(&n))
+            {
+                push_issue(
+                    issues,
+                    CLOUD_MANIFEST_FILE,
+                    &["inputs", idx_str, "max_length"],
+                    "max_length must be an integer in 1..=10000.",
+                );
+            }
+        }
+    }
 }
 
 fn parse_cloud_field_rule(
@@ -1849,9 +2654,9 @@ fn validate_cloud_toml_table(
                 };
                 let stop_signal = match run_tbl.get("stop_signal") {
                     None => None,
-                    Some(s) => match s.as_str() {
-                        Some(sig) if STOP_SIGNALS.contains(&sig) => Some(sig.to_owned()),
-                        _ => {
+                    Some(s) => match s.as_str().and_then(StopSignal::parse) {
+                        Some(sig) => Some(sig),
+                        None => {
                             push_issue(
                                 issues,
                                 CLOUD_MANIFEST_FILE,
@@ -1864,9 +2669,9 @@ fn validate_cloud_toml_table(
                 };
                 let output_layout = match run_tbl.get("output_layout") {
                     None => None,
-                    Some(o) => match o.as_str() {
-                        Some(layout) if OUTPUT_LAYOUTS.contains(&layout) => Some(layout.to_owned()),
-                        _ => {
+                    Some(o) => match o.as_str().and_then(OutputLayout::parse) {
+                        Some(layout) => Some(layout),
+                        None => {
                             push_issue(
                                 issues,
                                 CLOUD_MANIFEST_FILE,
@@ -2171,17 +2976,31 @@ fn validate_cloud_toml_table(
         );
     }
 
-    // Defense-in-depth: also verify the finite JSON document against the embedded JSON Schema.
-    if issues.len() == start_issues {
-        match TomlVal::Table(table.clone()).to_json() {
-            Ok(json_val) => {
-                if let Err(schema_errs) = validate_cloud_json_against_schema(&json_val) {
-                    for err in schema_errs {
-                        push_issue(issues, CLOUD_MANIFEST_FILE, &[], err);
+    // Always run the embedded Draft 2020-12 JSON Schema whenever the table converts cleanly to
+    // JSON so schema-only diagnostics (e.g. extra properties on inputs) are never suppressed by
+    // unrelated earlier issues, deduplicating by dot-path against already-emitted diagnostics.
+    match TomlVal::Table(table.clone()).to_json() {
+        Ok(json_val) => {
+            if let Err(schema_errs) = validate_cloud_json_against_schema_structured(&json_val) {
+                let existing_paths: HashSet<String> = issues[start_issues..]
+                    .iter()
+                    .map(|i| i.path.clone())
+                    .collect();
+                for (path, err) in schema_errs {
+                    if !existing_paths.contains(&path) {
+                        issues.push(ManifestIssue {
+                            file: CLOUD_MANIFEST_FILE.to_owned(),
+                            path,
+                            message: err,
+                        });
                     }
                 }
             }
-            Err(err) => push_issue(issues, CLOUD_MANIFEST_FILE, &[], err),
+        }
+        Err(err) => {
+            if issues.len() == start_issues {
+                push_issue(issues, CLOUD_MANIFEST_FILE, &[], err);
+            }
         }
     }
 
