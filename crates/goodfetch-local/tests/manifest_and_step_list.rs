@@ -365,11 +365,37 @@ fn step_list_format_major_check_distinguishes_missing_non_string_and_newer_major
 }
 
 #[tokio::test]
-async fn step_list_dispatch_seam_validates_format_and_stubs_execution_cleanly() {
+async fn step_list_dispatch_seam_validates_and_runs_step_lists_cleanly() {
+    use goodfetch_step_runner::{MockProtocolTransport, STEP_RUNNER_VERSION};
+
     let tmp = TempDir::new().expect("tempdir");
     std::fs::write(
         tmp.path().join("steps.json"),
-        r#"{"format":"1","steps":[]}"#,
+        serde_json::json!({
+            "format": "1",
+            "seeds": [{ "url": "https://example.com/item", "label": "extract_item" }],
+            "steps": [{
+                "id": "st_1",
+                "name": "extract_item",
+                "extract": [{
+                    "dataset": "items",
+                    "fields": {
+                        "title": {
+                            "id": "fd_1",
+                            "target_id": "tg_1",
+                            "frames": [],
+                            "ladder": [{ "kind": "css", "value": "h1" }],
+                            "read": { "kind": "text" },
+                            "type": "text",
+                            "required": true,
+                            "clean": [],
+                            "identifies": false
+                        }
+                    }
+                }]
+            }]
+        })
+        .to_string(),
     )
     .expect("write steps.json");
 
@@ -381,12 +407,15 @@ async fn step_list_dispatch_seam_validates_format_and_stubs_execution_cleanly() 
     let cloud = validated.cloud.expect("cloud");
     assert!(is_step_list(&cloud));
 
-    let val_err = validate_step_list(tmp.path(), &cloud).expect_err("stub returns unavailable");
-    assert!(matches!(val_err, StepListError::RunnerUnavailable { .. }));
+    let step_val = validate_step_list(tmp.path(), &cloud).expect("valid v1 foxhound step list");
+    assert!(step_val.runnable_in_v1);
+    assert_eq!(step_val.product, Product::Foxhound);
+    assert_eq!(step_val.derived_sites, vec!["example.com"]);
 
-    let run_err = run_step_list(StepListRunContext {
+    // Without an engine URL or binary, `run_step_list` reports EngineRequired cleanly.
+    let no_engine_err = run_step_list(StepListRunContext {
         dir: tmp.path().to_path_buf(),
-        manifest: cloud,
+        manifest: cloud.clone(),
         input_json: None,
         storage_dir: tmp.path().join("storage"),
         secrets: BTreeMap::new(),
@@ -400,6 +429,92 @@ async fn step_list_dispatch_seam_validates_format_and_stubs_execution_cleanly() 
         timeout_seconds: None,
     })
     .await
-    .expect_err("stub returns unavailable");
-    assert!(matches!(run_err, StepListError::RunnerUnavailable { .. }));
+    .expect_err("requires engine when neither url nor bin provided");
+    assert!(matches!(
+        no_engine_err,
+        StepListError::EngineRequired { .. }
+    ));
+
+    // With a protocol transport, execution succeeds end-to-end and stamps `step_runner_version`.
+    let transport = MockProtocolTransport::new();
+    let outcome = goodfetch_local::step_list::run_step_list_with_transport(
+        StepListRunContext {
+            dir: tmp.path().to_path_buf(),
+            manifest: cloud,
+            input_json: None,
+            storage_dir: tmp.path().join("storage"),
+            secrets: BTreeMap::new(),
+            parent_env: BTreeMap::new(),
+            engine_url: None,
+            engine_token: None,
+            engine_bin: None,
+            headed: false,
+            proxy_profile: None,
+            output_mode: goodfetch_core::OutputMode::Json,
+            timeout_seconds: None,
+        },
+        &transport,
+    )
+    .await
+    .expect("step list executes cleanly");
+    assert_eq!(outcome.exit_code, 0);
+    assert_eq!(outcome.product, Product::Foxhound);
+    assert_eq!(
+        outcome.step_runner_version.as_deref(),
+        Some(STEP_RUNNER_VERSION)
+    );
+    assert!(outcome.drift.is_none());
+    assert_eq!(outcome.quality.expect("quality").row_count, 1);
+
+    // Target drift surfaces structured DriftFailure + `step_runner_version` cleanly.
+    let drift_transport = MockProtocolTransport::new();
+    drift_transport.fail_selector("h1");
+    let drift_outcome = goodfetch_local::step_list::run_step_list_with_transport(
+        StepListRunContext {
+            dir: tmp.path().to_path_buf(),
+            manifest: validated_cloud_copy(&files),
+            input_json: None,
+            storage_dir: tmp.path().join("storage-drift"),
+            secrets: BTreeMap::new(),
+            parent_env: BTreeMap::new(),
+            engine_url: None,
+            engine_token: None,
+            engine_bin: None,
+            headed: false,
+            proxy_profile: None,
+            output_mode: goodfetch_core::OutputMode::Json,
+            timeout_seconds: None,
+        },
+        &drift_transport,
+    )
+    .await
+    .expect("drift returns structured outcome with exit_code 1");
+    assert_eq!(drift_outcome.exit_code, 1);
+    assert_eq!(
+        drift_outcome.step_runner_version.as_deref(),
+        Some(STEP_RUNNER_VERSION)
+    );
+    let drift = drift_outcome.drift.expect("drift failure reported");
+    assert_eq!(drift.step_id, "st_1");
+    assert_eq!(drift.target_id, "tg_1");
+
+    // Coexistence with `goodfetch-recipe.toml` is refused cleanly!
+    std::fs::write(tmp.path().join("goodfetch-recipe.toml"), "name = \"x\"\n")
+        .expect("write recipe manifest");
+    let coexist_err = validate_step_list(tmp.path(), &validated_cloud_copy(&files))
+        .expect_err("step-list cannot coexist with goodfetch-recipe.toml");
+    assert!(matches!(
+        coexist_err,
+        StepListError::RecipeManifestCoexistence { .. }
+    ));
+    assert_eq!(coexist_err.exit_code(), ExitCode::InvalidInput);
+}
+
+fn validated_cloud_copy(
+    files: &BTreeMap<String, String>,
+) -> goodfetch_local::manifest::CloudManifest {
+    validate_recipe_manifests(files)
+        .expect("valid manifest")
+        .cloud
+        .expect("cloud")
 }

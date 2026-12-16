@@ -311,17 +311,39 @@ fn validate_dispatches_step_list_and_directs_newer_format_major_to_goodfetch_upg
     .expect_err("format = 2 must fail");
     assert_eq!(err_int.error_code(), "invalid_format");
 
-    // Format "1" dispatches through the step_list seam cleanly
+    // Format "1" with valid v1 steps validates cleanly through `goodfetch-step-format`.
     std::fs::write(
         tmp.path().join("goodfetch-cloud.toml"),
-        "format = \"1\"\nproduct = \"foxhound\"\nentry = \"steps.json\"\n",
+        "format = \"1\"\nproduct = \"collie\"\nentry = \"steps.json\"\n",
     )
     .expect("write v1 manifest");
-    let err_v1 = execute_validate(&ValidateArgs {
+    std::fs::write(
+        tmp.path().join("steps.json"),
+        r#"{"format":"1","steps":[{"id":"st_1","name":"open","do":[{"id":"ac_1","kind":"go","url":"https://example.com/"}]}]}"#,
+    )
+    .expect("write valid v1 steps");
+    let ok_v1 = execute_validate(&ValidateArgs {
         dir: Some(tmp.path().to_path_buf()),
     })
-    .expect_err("v1 step list hits clean runner-unavailable stub");
-    assert!(matches!(err_v1, ValidateError::StepList(_)));
+    .expect("valid v1 step list passes validate");
+    assert!(ok_v1.valid);
+    let step_list_val = ok_v1.step_list.expect("step_list report present");
+    assert!(step_list_val.runnable_in_v1);
+    assert_eq!(step_list_val.derived_sites, vec!["example.com"]);
+
+    // Unmapped v1 construct (`hover`) fails cleanly with ExitCode::InvalidInput (3).
+    std::fs::write(
+        tmp.path().join("steps.json"),
+        r#"{"format":"1","steps":[{"id":"st_1","name":"open","do":[{"id":"ac_1","kind":"hover","target":{"target_id":"tg_1","frames":[],"ladder":[{"kind":"css","value":".menu"}]}}]}]}"#,
+    )
+    .expect("write unmapped v1 steps");
+    let err_unmapped = execute_validate(&ValidateArgs {
+        dir: Some(tmp.path().to_path_buf()),
+    })
+    .expect_err("unmapped v1 construct must fail");
+    assert!(matches!(err_unmapped, ValidateError::StepList(_)));
+    assert_eq!(err_unmapped.exit_code(), ExitCode::InvalidInput);
+    assert_eq!(err_unmapped.error_code(), "unmapped_v1_constructs");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

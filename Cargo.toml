@@ -5,6 +5,8 @@ members = [
     "crates/goodfetch-vault",
     "crates/goodfetch-telemetry",
     "crates/goodfetch-cloud-client",
+    "crates/goodfetch-step-format",
+    "crates/goodfetch-step-runner",
     "crates/goodfetch-local",
     "crates/goodfetch-cli",
 ]
@@ -29,6 +31,8 @@ goodfetch-core = { path = "crates/goodfetch-core" }
 goodfetch-vault = { path = "crates/goodfetch-vault" }
 goodfetch-telemetry = { path = "crates/goodfetch-telemetry" }
 goodfetch-cloud-client = { path = "crates/goodfetch-cloud-client" }
+goodfetch-step-format = { path = "crates/goodfetch-step-format" }
+goodfetch-step-runner = { path = "crates/goodfetch-step-runner" }
 goodfetch-local = { path = "crates/goodfetch-local" }
 
 aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "alloc", "zeroize"] }

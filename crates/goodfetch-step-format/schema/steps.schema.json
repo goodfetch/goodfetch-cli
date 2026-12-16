@@ -1,0 +1,2796 @@
+{
+  "$defs": {
+    "ActionItem": {
+      "additionalProperties": false,
+      "properties": {
+        "locator": {
+          "$ref": "#/$defs/Locator"
+        },
+        "several": {
+          "enum": [
+            "fail",
+            "first"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "locator",
+        "several"
+      ],
+      "type": "object"
+    },
+    "ActionTarget": {
+      "additionalProperties": false,
+      "properties": {
+        "fingerprint": {
+          "$ref": "#/$defs/TargetFingerprint"
+        },
+        "frames": {
+          "items": {
+            "$ref": "#/$defs/Locator"
+          },
+          "maxItems": 16,
+          "type": "array"
+        },
+        "item": {
+          "$ref": "#/$defs/ActionItem"
+        },
+        "ladder": {
+          "items": {
+            "$ref": "#/$defs/Locator"
+          },
+          "maxItems": 16,
+          "minItems": 1,
+          "type": "array"
+        },
+        "target_id": {
+          "$ref": "#/$defs/StableTargetId"
+        }
+      },
+      "required": [
+        "target_id",
+        "frames",
+        "ladder"
+      ],
+      "type": "object"
+    },
+    "AllowedDomains": {
+      "items": {
+        "$ref": "#/$defs/Host"
+      },
+      "maxItems": 20,
+      "minItems": 1,
+      "type": "array"
+    },
+    "CleanStep": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "trim",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "collapse spaces",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "find": {
+              "maxLength": 2000,
+              "minLength": 1,
+              "type": "string"
+            },
+            "kind": {
+              "const": "replace",
+              "type": "string"
+            },
+            "with": {
+              "maxLength": 2000,
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "find",
+            "with"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "keep match",
+              "type": "string"
+            },
+            "pattern": {
+              "maxLength": 2000,
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "pattern"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "decimal": {
+              "enum": [
+                ".",
+                ","
+              ],
+              "type": "string"
+            },
+            "kind": {
+              "const": "number",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "decimal"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "date",
+              "type": "string"
+            },
+            "order": {
+              "enum": [
+                "day first",
+                "month first",
+                "year first"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "order"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ContextField": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "clean": {
+              "items": {
+                "$ref": "#/$defs/CleanStep"
+              },
+              "maxItems": 20,
+              "type": "array"
+            },
+            "context": {
+              "const": "url",
+              "type": "string"
+            },
+            "id": {
+              "$ref": "#/$defs/StableFieldId"
+            },
+            "identifies": {
+              "type": "boolean"
+            },
+            "required": {
+              "type": "boolean"
+            },
+            "type": {
+              "$ref": "#/$defs/FieldType"
+            }
+          },
+          "required": [
+            "id",
+            "context",
+            "type",
+            "required",
+            "clean",
+            "identifies"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "clean": {
+              "items": {
+                "$ref": "#/$defs/CleanStep"
+              },
+              "maxItems": 20,
+              "type": "array"
+            },
+            "context": {
+              "const": "data",
+              "type": "string"
+            },
+            "id": {
+              "$ref": "#/$defs/StableFieldId"
+            },
+            "identifies": {
+              "type": "boolean"
+            },
+            "path": {
+              "$ref": "#/$defs/DataPath"
+            },
+            "required": {
+              "type": "boolean"
+            },
+            "source": {
+              "$ref": "#/$defs/DataSource"
+            },
+            "type": {
+              "$ref": "#/$defs/FieldType"
+            }
+          },
+          "required": [
+            "id",
+            "context",
+            "source",
+            "path",
+            "type",
+            "required",
+            "clean",
+            "identifies"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "clean": {
+              "items": {
+                "$ref": "#/$defs/CleanStep"
+              },
+              "maxItems": 20,
+              "type": "array"
+            },
+            "context": {
+              "const": "model",
+              "type": "string"
+            },
+            "id": {
+              "$ref": "#/$defs/StableFieldId"
+            },
+            "identifies": {
+              "type": "boolean"
+            },
+            "instruction": {
+              "maxLength": 2000,
+              "minLength": 1,
+              "type": "string"
+            },
+            "model": {
+              "$ref": "#/$defs/ModelId"
+            },
+            "per_run": {
+              "anyOf": [
+                {
+                  "maximum": 1000000000000,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "required": {
+              "type": "boolean"
+            },
+            "type": {
+              "$ref": "#/$defs/FieldType"
+            }
+          },
+          "required": [
+            "id",
+            "context",
+            "instruction",
+            "model",
+            "per_run",
+            "type",
+            "required",
+            "clean",
+            "identifies"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "DataPath": {
+      "maxLength": 500,
+      "pattern": "^\\$(?:\\.[\\p{L}_@$][\\p{L}\\p{N}_@$-]*|\\[\\d{1,6}\\]|\\[\"[^\"\\\\]{1,200}\"\\])+$",
+      "type": "string"
+    },
+    "DataSource": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "metadata",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "json-ld",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "maxLength": 200,
+              "minLength": 1,
+              "type": "string"
+            },
+            "kind": {
+              "const": "script",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "id"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "response",
+              "type": "string"
+            },
+            "url": {
+              "format": "uri",
+              "maxLength": 2000,
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "url"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "DeclaredField": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/ElementField"
+        },
+        {
+          "$ref": "#/$defs/ContextField"
+        }
+      ]
+    },
+    "ElementField": {
+      "additionalProperties": false,
+      "properties": {
+        "clean": {
+          "items": {
+            "$ref": "#/$defs/CleanStep"
+          },
+          "maxItems": 20,
+          "type": "array"
+        },
+        "fingerprint": {
+          "$ref": "#/$defs/TargetFingerprint"
+        },
+        "frames": {
+          "items": {
+            "$ref": "#/$defs/Locator"
+          },
+          "maxItems": 16,
+          "type": "array"
+        },
+        "id": {
+          "$ref": "#/$defs/StableFieldId"
+        },
+        "identifies": {
+          "type": "boolean"
+        },
+        "item": {
+          "$ref": "#/$defs/FieldItem"
+        },
+        "ladder": {
+          "items": {
+            "$ref": "#/$defs/Locator"
+          },
+          "maxItems": 16,
+          "minItems": 1,
+          "type": "array"
+        },
+        "read": {
+          "$ref": "#/$defs/FieldRead"
+        },
+        "required": {
+          "type": "boolean"
+        },
+        "take": {
+          "$ref": "#/$defs/FieldTake"
+        },
+        "target_id": {
+          "$ref": "#/$defs/StableTargetId"
+        },
+        "type": {
+          "$ref": "#/$defs/FieldType"
+        }
+      },
+      "required": [
+        "id",
+        "target_id",
+        "frames",
+        "ladder",
+        "read",
+        "type",
+        "required",
+        "clean",
+        "identifies"
+      ],
+      "type": "object"
+    },
+    "ErrorPolicy": {
+      "additionalProperties": false,
+      "properties": {
+        "every": {
+          "maximum": 3600,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "retries": {
+          "maximum": 10,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "then": {
+          "enum": [
+            "skip",
+            "stop",
+            "ask a person"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "retries",
+        "every",
+        "then"
+      ],
+      "type": "object"
+    },
+    "Extract": {
+      "additionalProperties": false,
+      "properties": {
+        "dataset": {
+          "$ref": "#/$defs/StepName"
+        },
+        "fields": {
+          "additionalProperties": {
+            "$ref": "#/$defs/DeclaredField"
+          },
+          "propertyNames": {
+            "maxLength": 200,
+            "minLength": 1,
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "instruction": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "dataset"
+      ],
+      "type": "object"
+    },
+    "FieldItem": {
+      "additionalProperties": false,
+      "properties": {
+        "locator": {
+          "$ref": "#/$defs/Locator"
+        },
+        "several": {
+          "enum": [
+            "fail",
+            "first",
+            "list"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "locator",
+        "several"
+      ],
+      "type": "object"
+    },
+    "FieldName": {
+      "maxLength": 64,
+      "pattern": "^[a-z][A-Za-z0-9_]*$",
+      "type": "string"
+    },
+    "FieldRead": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "text",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "link",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "image",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "html",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "attribute",
+              "type": "string"
+            },
+            "name": {
+              "maxLength": 200,
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "name"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "FieldTake": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "all",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "first",
+              "type": "string"
+            },
+            "n": {
+              "maximum": 10000,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "per": {
+              "enum": [
+                "page",
+                "total"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "n",
+            "per"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "nth",
+              "type": "string"
+            },
+            "n": {
+              "maximum": 10000,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "n"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "from": {
+              "maximum": 10000,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "kind": {
+              "const": "range",
+              "type": "string"
+            },
+            "to": {
+              "maximum": 10000,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "from",
+            "to"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "contains": {
+              "maxLength": 200,
+              "minLength": 1,
+              "type": "string"
+            },
+            "kind": {
+              "const": "filter",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "contains"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "FieldType": {
+      "enum": [
+        "text",
+        "number",
+        "integer",
+        "date",
+        "url"
+      ],
+      "type": "string"
+    },
+    "FollowRule": {
+      "additionalProperties": false,
+      "properties": {
+        "carry": {
+          "items": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 100,
+          "type": "array",
+          "uniqueItems": true
+        },
+        "exclude": {
+          "$ref": "#/$defs/UrlPatterns"
+        },
+        "include": {
+          "$ref": "#/$defs/UrlPatterns"
+        },
+        "label": {
+          "$ref": "#/$defs/StepName"
+        },
+        "limit": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "links": {
+          "maxLength": 2000,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "links",
+        "label"
+      ],
+      "type": "object"
+    },
+    "ForEachInput": {
+      "additionalProperties": false,
+      "properties": {
+        "input": {
+          "additionalProperties": false,
+          "properties": {
+            "default": {
+              "items": {
+                "maxLength": 10000,
+                "type": "string"
+              },
+              "maxItems": 1000,
+              "minItems": 1,
+              "type": "array"
+            },
+            "description": {
+              "maxLength": 500,
+              "minLength": 1,
+              "type": "string"
+            },
+            "domains": {
+              "$ref": "#/$defs/AllowedDomains"
+            },
+            "examples": {
+              "items": {
+                "items": {
+                  "maxLength": 10000,
+                  "type": "string"
+                },
+                "maxItems": 20,
+                "type": "array"
+              },
+              "maxItems": 5,
+              "type": "array"
+            },
+            "label": {
+              "maxLength": 100,
+              "minLength": 1,
+              "type": "string"
+            },
+            "name": {
+              "$ref": "#/$defs/FieldName"
+            },
+            "required": {
+              "default": false,
+              "type": "boolean"
+            },
+            "type": {
+              "const": "list",
+              "type": "string"
+            }
+          },
+          "required": [
+            "name",
+            "label",
+            "type",
+            "default"
+          ],
+          "type": "object"
+        }
+      },
+      "required": [
+        "input"
+      ],
+      "type": "object"
+    },
+    "Host": {
+      "maxLength": 253,
+      "minLength": 1,
+      "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$",
+      "type": "string"
+    },
+    "InputName": {
+      "maxLength": 64,
+      "pattern": "^[a-z][a-z0-9_]*$",
+      "type": "string"
+    },
+    "InterruptionRule": {
+      "additionalProperties": false,
+      "properties": {
+        "do": {
+          "items": {
+            "$ref": "#/$defs/PageAction"
+          },
+          "maxItems": 5,
+          "minItems": 1,
+          "type": "array"
+        },
+        "shows": {
+          "$ref": "#/$defs/ActionTarget"
+        }
+      },
+      "required": [
+        "shows",
+        "do"
+      ],
+      "type": "object"
+    },
+    "KeptFile": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "keep": {
+              "const": "screenshot",
+              "type": "string"
+            },
+            "name": {
+              "maxLength": 64,
+              "minLength": 1,
+              "pattern": "^[a-z][a-z0-9_-]*$",
+              "type": "string"
+            },
+            "of": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ActionTarget"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "keep",
+            "name",
+            "of"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "keep": {
+              "const": "pdf",
+              "type": "string"
+            },
+            "name": {
+              "maxLength": 64,
+              "minLength": 1,
+              "pattern": "^[a-z][a-z0-9_-]*$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "keep",
+            "name"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "keep": {
+              "const": "download",
+              "type": "string"
+            },
+            "name": {
+              "maxLength": 2000,
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "keep",
+            "name"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Locator": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "role",
+              "type": "string"
+            },
+            "name": {
+              "maxLength": 2000,
+              "type": "string"
+            },
+            "role": {
+              "maxLength": 64,
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "role",
+            "name"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "test id",
+              "type": "string"
+            },
+            "value": {
+              "maxLength": 2000,
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "css",
+              "type": "string"
+            },
+            "value": {
+              "maxLength": 2000,
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "xpath",
+              "type": "string"
+            },
+            "value": {
+              "maxLength": 2000,
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ModelId": {
+      "pattern": "^[a-z0-9-]+/[A-Za-z0-9._:-]+$",
+      "type": "string"
+    },
+    "PageAction": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "effect": {
+              "const": true,
+              "type": "boolean"
+            },
+            "id": {
+              "$ref": "#/$defs/StableActionId"
+            },
+            "input": {
+              "$ref": "#/$defs/StepListInput"
+            },
+            "kind": {
+              "const": "go",
+              "type": "string"
+            },
+            "on_error": {
+              "$ref": "#/$defs/ErrorPolicy"
+            },
+            "only_if": {
+              "$ref": "#/$defs/StepCondition"
+            },
+            "url": {
+              "maxLength": 2000,
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "kind",
+            "url"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "effect": {
+              "const": true,
+              "type": "boolean"
+            },
+            "id": {
+              "$ref": "#/$defs/StableActionId"
+            },
+            "kind": {
+              "const": "switch tab",
+              "type": "string"
+            },
+            "on_error": {
+              "$ref": "#/$defs/ErrorPolicy"
+            },
+            "only_if": {
+              "$ref": "#/$defs/StepCondition"
+            },
+            "to": {
+              "enum": [
+                "newest",
+                "first"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "kind",
+            "to"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "effect": {
+              "const": true,
+              "type": "boolean"
+            },
+            "id": {
+              "$ref": "#/$defs/StableActionId"
+            },
+            "kind": {
+              "const": "click",
+              "type": "string"
+            },
+            "on_error": {
+              "$ref": "#/$defs/ErrorPolicy"
+            },
+            "only_if": {
+              "$ref": "#/$defs/StepCondition"
+            },
+            "target": {
+              "$ref": "#/$defs/ActionTarget"
+            }
+          },
+          "required": [
+            "id",
+            "kind",
+            "target"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "effect": {
+              "const": true,
+              "type": "boolean"
+            },
+            "id": {
+              "$ref": "#/$defs/StableActionId"
+            },
+            "input": {
+              "$ref": "#/$defs/StepListInput"
+            },
+            "kind": {
+              "const": "fill",
+              "type": "string"
+            },
+            "on_error": {
+              "$ref": "#/$defs/ErrorPolicy"
+            },
+            "only_if": {
+              "$ref": "#/$defs/StepCondition"
+            },
+            "target": {
+              "$ref": "#/$defs/ActionTarget"
+            },
+            "value": {
+              "maxLength": 2000,
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "kind",
+            "target",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "effect": {
+              "const": true,
+              "type": "boolean"
+            },
+            "id": {
+              "$ref": "#/$defs/StableActionId"
+            },
+            "input": {
+              "$ref": "#/$defs/StepListInput"
+            },
+            "kind": {
+              "const": "choose",
+              "type": "string"
+            },
+            "on_error": {
+              "$ref": "#/$defs/ErrorPolicy"
+            },
+            "only_if": {
+              "$ref": "#/$defs/StepCondition"
+            },
+            "option": {
+              "maxLength": 2000,
+              "minLength": 1,
+              "type": "string"
+            },
+            "target": {
+              "$ref": "#/$defs/ActionTarget"
+            }
+          },
+          "required": [
+            "id",
+            "kind",
+            "target",
+            "option"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "effect": {
+              "const": true,
+              "type": "boolean"
+            },
+            "id": {
+              "$ref": "#/$defs/StableActionId"
+            },
+            "kind": {
+              "const": "hover",
+              "type": "string"
+            },
+            "on_error": {
+              "$ref": "#/$defs/ErrorPolicy"
+            },
+            "only_if": {
+              "$ref": "#/$defs/StepCondition"
+            },
+            "target": {
+              "$ref": "#/$defs/ActionTarget"
+            }
+          },
+          "required": [
+            "id",
+            "kind",
+            "target"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "effect": {
+              "const": true,
+              "type": "boolean"
+            },
+            "id": {
+              "$ref": "#/$defs/StableActionId"
+            },
+            "key": {
+              "maxLength": 50,
+              "minLength": 1,
+              "type": "string"
+            },
+            "kind": {
+              "const": "press",
+              "type": "string"
+            },
+            "on_error": {
+              "$ref": "#/$defs/ErrorPolicy"
+            },
+            "only_if": {
+              "$ref": "#/$defs/StepCondition"
+            },
+            "target": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ActionTarget"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "kind",
+            "key",
+            "target"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "checked": {
+              "type": "boolean"
+            },
+            "effect": {
+              "const": true,
+              "type": "boolean"
+            },
+            "id": {
+              "$ref": "#/$defs/StableActionId"
+            },
+            "kind": {
+              "const": "check",
+              "type": "string"
+            },
+            "on_error": {
+              "$ref": "#/$defs/ErrorPolicy"
+            },
+            "only_if": {
+              "$ref": "#/$defs/StepCondition"
+            },
+            "target": {
+              "$ref": "#/$defs/ActionTarget"
+            }
+          },
+          "required": [
+            "id",
+            "kind",
+            "target",
+            "checked"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "effect": {
+              "const": true,
+              "type": "boolean"
+            },
+            "file": {
+              "maxLength": 200,
+              "minLength": 1,
+              "type": "string"
+            },
+            "id": {
+              "$ref": "#/$defs/StableActionId"
+            },
+            "kind": {
+              "const": "upload",
+              "type": "string"
+            },
+            "on_error": {
+              "$ref": "#/$defs/ErrorPolicy"
+            },
+            "only_if": {
+              "$ref": "#/$defs/StepCondition"
+            },
+            "target": {
+              "$ref": "#/$defs/ActionTarget"
+            }
+          },
+          "required": [
+            "id",
+            "kind",
+            "target",
+            "file"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "effect": {
+              "const": true,
+              "type": "boolean"
+            },
+            "id": {
+              "$ref": "#/$defs/StableActionId"
+            },
+            "kind": {
+              "const": "download",
+              "type": "string"
+            },
+            "name": {
+              "maxLength": 200,
+              "minLength": 1,
+              "type": "string"
+            },
+            "on_error": {
+              "$ref": "#/$defs/ErrorPolicy"
+            },
+            "only_if": {
+              "$ref": "#/$defs/StepCondition"
+            },
+            "target": {
+              "$ref": "#/$defs/ActionTarget"
+            }
+          },
+          "required": [
+            "id",
+            "kind",
+            "target",
+            "name"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "answer": {
+              "enum": [
+                "accept",
+                "dismiss"
+              ],
+              "type": "string"
+            },
+            "effect": {
+              "const": true,
+              "type": "boolean"
+            },
+            "id": {
+              "$ref": "#/$defs/StableActionId"
+            },
+            "input": {
+              "$ref": "#/$defs/StepListInput"
+            },
+            "kind": {
+              "const": "dialog",
+              "type": "string"
+            },
+            "on_error": {
+              "$ref": "#/$defs/ErrorPolicy"
+            },
+            "only_if": {
+              "$ref": "#/$defs/StepCondition"
+            },
+            "text": {
+              "anyOf": [
+                {
+                  "maxLength": 2000,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "kind",
+            "answer",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "effect": {
+              "const": true,
+              "type": "boolean"
+            },
+            "id": {
+              "$ref": "#/$defs/StableActionId"
+            },
+            "kind": {
+              "const": "wait for element",
+              "type": "string"
+            },
+            "on_error": {
+              "$ref": "#/$defs/ErrorPolicy"
+            },
+            "only_if": {
+              "$ref": "#/$defs/StepCondition"
+            },
+            "state": {
+              "enum": [
+                "visible",
+                "hidden",
+                "enabled"
+              ],
+              "type": "string"
+            },
+            "target": {
+              "$ref": "#/$defs/ActionTarget"
+            }
+          },
+          "required": [
+            "id",
+            "kind",
+            "target",
+            "state"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "effect": {
+              "const": true,
+              "type": "boolean"
+            },
+            "id": {
+              "$ref": "#/$defs/StableActionId"
+            },
+            "kind": {
+              "const": "wait for url",
+              "type": "string"
+            },
+            "matches": {
+              "maxLength": 2000,
+              "minLength": 1,
+              "type": "string"
+            },
+            "on_error": {
+              "$ref": "#/$defs/ErrorPolicy"
+            },
+            "only_if": {
+              "$ref": "#/$defs/StepCondition"
+            }
+          },
+          "required": [
+            "id",
+            "kind",
+            "matches"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "effect": {
+              "const": true,
+              "type": "boolean"
+            },
+            "id": {
+              "$ref": "#/$defs/StableActionId"
+            },
+            "kind": {
+              "const": "wait for response",
+              "type": "string"
+            },
+            "matches": {
+              "maxLength": 2000,
+              "minLength": 1,
+              "type": "string"
+            },
+            "on_error": {
+              "$ref": "#/$defs/ErrorPolicy"
+            },
+            "only_if": {
+              "$ref": "#/$defs/StepCondition"
+            }
+          },
+          "required": [
+            "id",
+            "kind",
+            "matches"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "contains": {
+              "anyOf": [
+                {
+                  "maxLength": 2000,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "effect": {
+              "const": true,
+              "type": "boolean"
+            },
+            "id": {
+              "$ref": "#/$defs/StableActionId"
+            },
+            "kind": {
+              "const": "expect",
+              "type": "string"
+            },
+            "on_error": {
+              "$ref": "#/$defs/ErrorPolicy"
+            },
+            "only_if": {
+              "$ref": "#/$defs/StepCondition"
+            },
+            "target": {
+              "$ref": "#/$defs/ActionTarget"
+            }
+          },
+          "required": [
+            "id",
+            "kind",
+            "target",
+            "contains"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "effect": {
+              "const": true,
+              "type": "boolean"
+            },
+            "id": {
+              "$ref": "#/$defs/StableActionId"
+            },
+            "kind": {
+              "const": "ask",
+              "type": "string"
+            },
+            "on_error": {
+              "$ref": "#/$defs/ErrorPolicy"
+            },
+            "only_if": {
+              "$ref": "#/$defs/StepCondition"
+            },
+            "question": {
+              "maxLength": 500,
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "kind",
+            "question"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "PageCap": {
+      "maximum": 100000,
+      "minimum": 1,
+      "type": "integer"
+    },
+    "Pagination": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "by": {
+              "enum": [
+                "next link",
+                "page numbers"
+              ],
+              "type": "string"
+            },
+            "cap": {
+              "$ref": "#/$defs/PageCap"
+            },
+            "links": {
+              "maxLength": 2000,
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "by",
+            "links",
+            "cap"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "button": {
+              "maxLength": 2000,
+              "minLength": 1,
+              "type": "string"
+            },
+            "by": {
+              "const": "load more",
+              "type": "string"
+            },
+            "cap": {
+              "$ref": "#/$defs/PageCap"
+            }
+          },
+          "required": [
+            "by",
+            "button",
+            "cap"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "by": {
+              "const": "infinite scroll",
+              "type": "string"
+            },
+            "cap": {
+              "$ref": "#/$defs/PageCap"
+            }
+          },
+          "required": [
+            "by",
+            "cap"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "by": {
+              "const": "data API",
+              "type": "string"
+            },
+            "cap": {
+              "$ref": "#/$defs/PageCap"
+            },
+            "items": {
+              "$ref": "#/$defs/DataPath"
+            },
+            "url": {
+              "maxLength": 2000,
+              "minLength": 1,
+              "pattern": "^https?://.*\\{page\\}",
+              "type": "string"
+            },
+            "way": {
+              "const": "page",
+              "type": "string"
+            }
+          },
+          "required": [
+            "by",
+            "way",
+            "url",
+            "items",
+            "cap"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "by": {
+              "const": "data API",
+              "type": "string"
+            },
+            "cap": {
+              "$ref": "#/$defs/PageCap"
+            },
+            "items": {
+              "$ref": "#/$defs/DataPath"
+            },
+            "size": {
+              "maximum": 10000,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "url": {
+              "maxLength": 2000,
+              "minLength": 1,
+              "pattern": "^https?://.*\\{offset\\}",
+              "type": "string"
+            },
+            "way": {
+              "const": "offset",
+              "type": "string"
+            }
+          },
+          "required": [
+            "by",
+            "way",
+            "url",
+            "size",
+            "items",
+            "cap"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "by": {
+              "const": "data API",
+              "type": "string"
+            },
+            "cap": {
+              "$ref": "#/$defs/PageCap"
+            },
+            "cursor": {
+              "$ref": "#/$defs/DataPath"
+            },
+            "items": {
+              "$ref": "#/$defs/DataPath"
+            },
+            "url": {
+              "maxLength": 2000,
+              "minLength": 1,
+              "pattern": "^https?://.*\\{cursor\\}",
+              "type": "string"
+            },
+            "way": {
+              "const": "cursor",
+              "type": "string"
+            }
+          },
+          "required": [
+            "by",
+            "way",
+            "url",
+            "cursor",
+            "items",
+            "cap"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "by": {
+              "const": "data API",
+              "type": "string"
+            },
+            "cap": {
+              "$ref": "#/$defs/PageCap"
+            },
+            "items": {
+              "$ref": "#/$defs/DataPath"
+            },
+            "next": {
+              "$ref": "#/$defs/DataPath"
+            },
+            "url": {
+              "maxLength": 2000,
+              "minLength": 1,
+              "pattern": "^https?://.*",
+              "type": "string"
+            },
+            "way": {
+              "const": "next address",
+              "type": "string"
+            }
+          },
+          "required": [
+            "by",
+            "way",
+            "url",
+            "next",
+            "items",
+            "cap"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Seed": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "label": {
+              "$ref": "#/$defs/StepName"
+            },
+            "payload": {},
+            "url": {
+              "pattern": "^https?://",
+              "type": "string"
+            }
+          },
+          "required": [
+            "url",
+            "label"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "input": {
+              "$ref": "#/$defs/UrlListInput"
+            },
+            "label": {
+              "$ref": "#/$defs/StepName"
+            }
+          },
+          "required": [
+            "input",
+            "label"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "rules": {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "label": {
+                    "$ref": "#/$defs/StepName"
+                  },
+                  "pattern": {
+                    "maxLength": 2000,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "pattern",
+                  "label"
+                ],
+                "type": "object"
+              },
+              "maxItems": 50,
+              "minItems": 1,
+              "type": "array"
+            },
+            "sitemap": {
+              "maxLength": 2000,
+              "pattern": "^https?://",
+              "type": "string"
+            }
+          },
+          "required": [
+            "sitemap",
+            "rules"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "SignInStep": {
+      "additionalProperties": false,
+      "properties": {
+        "check": {
+          "anyOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "contains": {
+                  "anyOf": [
+                    {
+                      "maxLength": 2000,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "target": {
+                  "$ref": "#/$defs/ActionTarget"
+                }
+              },
+              "required": [
+                "target",
+                "contains"
+              ],
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "codes": {
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "to": {
+                  "const": "a person",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "to"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "source": {
+                  "maxLength": 100,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "to": {
+                  "const": "a code source",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "to",
+                "source"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "keep": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/InputName"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "page": {
+          "maxLength": 2000,
+          "minLength": 1,
+          "pattern": "^https?://",
+          "type": "string"
+        }
+      },
+      "required": [
+        "page",
+        "check",
+        "keep",
+        "codes"
+      ],
+      "type": "object"
+    },
+    "StableActionId": {
+      "pattern": "^ac_[0-9a-zA-Z_-]{1,64}$",
+      "type": "string"
+    },
+    "StableFieldId": {
+      "pattern": "^fd_[0-9a-zA-Z_-]{1,64}$",
+      "type": "string"
+    },
+    "StableStepId": {
+      "pattern": "^st_[0-9a-zA-Z_-]{1,64}$",
+      "type": "string"
+    },
+    "StableTargetId": {
+      "pattern": "^tg_[0-9a-zA-Z_-]{1,64}$",
+      "type": "string"
+    },
+    "Step": {
+      "additionalProperties": false,
+      "properties": {
+        "do": {
+          "items": {
+            "$ref": "#/$defs/PageAction"
+          },
+          "maxItems": 100,
+          "type": "array"
+        },
+        "extract": {
+          "items": {
+            "$ref": "#/$defs/Extract"
+          },
+          "maxItems": 200,
+          "type": "array"
+        },
+        "files": {
+          "items": {
+            "$ref": "#/$defs/KeptFile"
+          },
+          "maxItems": 10,
+          "type": "array"
+        },
+        "follow": {
+          "items": {
+            "$ref": "#/$defs/FollowRule"
+          },
+          "maxItems": 50,
+          "type": "array"
+        },
+        "id": {
+          "$ref": "#/$defs/StableStepId"
+        },
+        "name": {
+          "$ref": "#/$defs/StepName"
+        },
+        "on_error": {
+          "$ref": "#/$defs/ErrorPolicy"
+        },
+        "only_if": {
+          "$ref": "#/$defs/StepCondition"
+        },
+        "paginate": {
+          "$ref": "#/$defs/Pagination"
+        },
+        "payload_schema": {
+          "additionalProperties": {},
+          "type": "object"
+        },
+        "settings": {
+          "additionalProperties": false,
+          "properties": {
+            "fetch.tier": {
+              "enum": [
+                "auto",
+                "http",
+                "discovered_api",
+                "browser_fetch",
+                "light_browser",
+                "browser"
+              ],
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "sign_in": {
+          "$ref": "#/$defs/SignInStep"
+        },
+        "when_shows": {
+          "items": {
+            "$ref": "#/$defs/InterruptionRule"
+          },
+          "maxItems": 10,
+          "type": "array"
+        }
+      },
+      "required": [
+        "id",
+        "name"
+      ],
+      "type": "object"
+    },
+    "StepCondition": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "is": {
+              "enum": [
+                "there",
+                "visible"
+              ],
+              "type": "string"
+            },
+            "target": {
+              "$ref": "#/$defs/ActionTarget"
+            }
+          },
+          "required": [
+            "is",
+            "target"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "is": {
+              "const": "text contains",
+              "type": "string"
+            },
+            "target": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ActionTarget"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "text": {
+              "maxLength": 500,
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "is",
+            "target",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "is": {
+              "const": "url matches",
+              "type": "string"
+            },
+            "matches": {
+              "maxLength": 2000,
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "is",
+            "matches"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "is": {
+              "const": "signed in",
+              "type": "string"
+            }
+          },
+          "required": [
+            "is"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "StepListInput": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "default": {
+              "maxLength": 10000,
+              "type": "string"
+            },
+            "description": {
+              "maxLength": 500,
+              "minLength": 1,
+              "type": "string"
+            },
+            "examples": {
+              "items": {
+                "maxLength": 10000,
+                "type": "string"
+              },
+              "maxItems": 5,
+              "type": "array"
+            },
+            "label": {
+              "maxLength": 100,
+              "minLength": 1,
+              "type": "string"
+            },
+            "max_length": {
+              "exclusiveMinimum": 0,
+              "maximum": 10000,
+              "type": "integer"
+            },
+            "name": {
+              "$ref": "#/$defs/FieldName"
+            },
+            "required": {
+              "default": false,
+              "type": "boolean"
+            },
+            "type": {
+              "const": "text",
+              "type": "string"
+            }
+          },
+          "required": [
+            "name",
+            "label",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "default": {
+              "type": "string"
+            },
+            "description": {
+              "maxLength": 500,
+              "minLength": 1,
+              "type": "string"
+            },
+            "domains": {
+              "$ref": "#/$defs/AllowedDomains"
+            },
+            "examples": {
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 5,
+              "type": "array"
+            },
+            "label": {
+              "maxLength": 100,
+              "minLength": 1,
+              "type": "string"
+            },
+            "name": {
+              "$ref": "#/$defs/FieldName"
+            },
+            "required": {
+              "default": false,
+              "type": "boolean"
+            },
+            "type": {
+              "const": "url",
+              "type": "string"
+            }
+          },
+          "required": [
+            "name",
+            "label",
+            "type",
+            "domains"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "default": {
+              "maximum": 9007199254740991,
+              "minimum": -9007199254740991,
+              "type": "integer"
+            },
+            "description": {
+              "maxLength": 500,
+              "minLength": 1,
+              "type": "string"
+            },
+            "examples": {
+              "items": {
+                "maximum": 9007199254740991,
+                "minimum": -9007199254740991,
+                "type": "integer"
+              },
+              "maxItems": 5,
+              "type": "array"
+            },
+            "label": {
+              "maxLength": 100,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maximum": {
+              "maximum": 9007199254740991,
+              "minimum": -9007199254740991,
+              "type": "integer"
+            },
+            "minimum": {
+              "maximum": 9007199254740991,
+              "minimum": -9007199254740991,
+              "type": "integer"
+            },
+            "name": {
+              "$ref": "#/$defs/FieldName"
+            },
+            "required": {
+              "default": false,
+              "type": "boolean"
+            },
+            "type": {
+              "const": "integer",
+              "type": "string"
+            }
+          },
+          "required": [
+            "name",
+            "label",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "default": {
+              "type": "number"
+            },
+            "description": {
+              "maxLength": 500,
+              "minLength": 1,
+              "type": "string"
+            },
+            "examples": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 5,
+              "type": "array"
+            },
+            "label": {
+              "maxLength": 100,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maximum": {
+              "type": "number"
+            },
+            "minimum": {
+              "type": "number"
+            },
+            "name": {
+              "$ref": "#/$defs/FieldName"
+            },
+            "required": {
+              "default": false,
+              "type": "boolean"
+            },
+            "type": {
+              "const": "number",
+              "type": "string"
+            }
+          },
+          "required": [
+            "name",
+            "label",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "default": {
+              "type": "boolean"
+            },
+            "description": {
+              "maxLength": 500,
+              "minLength": 1,
+              "type": "string"
+            },
+            "label": {
+              "maxLength": 100,
+              "minLength": 1,
+              "type": "string"
+            },
+            "name": {
+              "$ref": "#/$defs/FieldName"
+            },
+            "required": {
+              "default": false,
+              "type": "boolean"
+            },
+            "type": {
+              "const": "boolean",
+              "type": "string"
+            }
+          },
+          "required": [
+            "name",
+            "label",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "choices": {
+              "items": {
+                "maxLength": 100,
+                "minLength": 1,
+                "type": "string"
+              },
+              "maxItems": 50,
+              "minItems": 1,
+              "type": "array"
+            },
+            "default": {
+              "type": "string"
+            },
+            "description": {
+              "maxLength": 500,
+              "minLength": 1,
+              "type": "string"
+            },
+            "examples": {
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 5,
+              "type": "array"
+            },
+            "label": {
+              "maxLength": 100,
+              "minLength": 1,
+              "type": "string"
+            },
+            "name": {
+              "$ref": "#/$defs/FieldName"
+            },
+            "required": {
+              "default": false,
+              "type": "boolean"
+            },
+            "type": {
+              "const": "choice",
+              "type": "string"
+            }
+          },
+          "required": [
+            "name",
+            "label",
+            "type",
+            "choices"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "default": {
+              "items": {
+                "maxLength": 10000,
+                "type": "string"
+              },
+              "maxItems": 1000,
+              "type": "array"
+            },
+            "description": {
+              "maxLength": 500,
+              "minLength": 1,
+              "type": "string"
+            },
+            "domains": {
+              "$ref": "#/$defs/AllowedDomains"
+            },
+            "examples": {
+              "items": {
+                "items": {
+                  "maxLength": 10000,
+                  "type": "string"
+                },
+                "maxItems": 20,
+                "type": "array"
+              },
+              "maxItems": 5,
+              "type": "array"
+            },
+            "label": {
+              "maxLength": 100,
+              "minLength": 1,
+              "type": "string"
+            },
+            "name": {
+              "$ref": "#/$defs/FieldName"
+            },
+            "required": {
+              "default": false,
+              "type": "boolean"
+            },
+            "type": {
+              "const": "list",
+              "type": "string"
+            }
+          },
+          "required": [
+            "name",
+            "label",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "description": {
+              "maxLength": 500,
+              "minLength": 1,
+              "type": "string"
+            },
+            "domains": {
+              "$ref": "#/$defs/AllowedDomains"
+            },
+            "label": {
+              "maxLength": 100,
+              "minLength": 1,
+              "type": "string"
+            },
+            "name": {
+              "$ref": "#/$defs/FieldName"
+            },
+            "required": {
+              "default": false,
+              "type": "boolean"
+            },
+            "type": {
+              "const": "secret",
+              "type": "string"
+            }
+          },
+          "required": [
+            "name",
+            "label",
+            "type",
+            "domains"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "description": {
+              "maxLength": 500,
+              "minLength": 1,
+              "type": "string"
+            },
+            "label": {
+              "maxLength": 100,
+              "minLength": 1,
+              "type": "string"
+            },
+            "max_length": {
+              "exclusiveMinimum": 0,
+              "maximum": 10000,
+              "type": "integer"
+            },
+            "name": {
+              "$ref": "#/$defs/FieldName"
+            },
+            "required": {
+              "default": false,
+              "type": "boolean"
+            },
+            "type": {
+              "const": "secret_value",
+              "type": "string"
+            }
+          },
+          "required": [
+            "name",
+            "label",
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "StepName": {
+      "pattern": "^[a-z][a-z0-9_-]*$",
+      "type": "string"
+    },
+    "TargetFingerprint": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "maxLength": 100,
+          "minLength": 1,
+          "type": "string"
+        },
+        "label": {
+          "anyOf": [
+            {
+              "maxLength": 500,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "text": {
+          "anyOf": [
+            {
+              "maxLength": 2000,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "label",
+        "text"
+      ],
+      "type": "object"
+    },
+    "UrlListInput": {
+      "additionalProperties": false,
+      "properties": {
+        "default": {
+          "items": {
+            "maxLength": 10000,
+            "type": "string"
+          },
+          "maxItems": 1000,
+          "type": "array"
+        },
+        "description": {
+          "maxLength": 500,
+          "minLength": 1,
+          "type": "string"
+        },
+        "domains": {
+          "$ref": "#/$defs/AllowedDomains"
+        },
+        "examples": {
+          "items": {
+            "items": {
+              "maxLength": 10000,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "type": "array"
+          },
+          "maxItems": 5,
+          "type": "array"
+        },
+        "label": {
+          "maxLength": 100,
+          "minLength": 1,
+          "type": "string"
+        },
+        "name": {
+          "$ref": "#/$defs/FieldName"
+        },
+        "required": {
+          "default": false,
+          "type": "boolean"
+        },
+        "type": {
+          "const": "list",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "label",
+        "type",
+        "domains"
+      ],
+      "type": "object"
+    },
+    "UrlPatterns": {
+      "items": {
+        "maxLength": 2000,
+        "minLength": 1,
+        "type": "string"
+      },
+      "maxItems": 50,
+      "type": "array"
+    }
+  },
+  "$id": "https://goodfetch.dev/schemas/steps.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Canonical step-list Recipe AST schema (format = \"1\") owned by goodfetch-step-format.",
+  "properties": {
+    "for_each": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ForEachInput"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "format": {
+      "const": "1",
+      "type": "string"
+    },
+    "seeds": {
+      "items": {
+        "$ref": "#/$defs/Seed"
+      },
+      "minItems": 1,
+      "type": "array"
+    },
+    "steps": {
+      "items": {
+        "$ref": "#/$defs/Step"
+      },
+      "maxItems": 100,
+      "type": "array"
+    }
+  },
+  "required": [
+    "format",
+    "steps"
+  ],
+  "title": "Goodfetch Step-List Recipe (steps.json)",
+  "type": "object"
+}

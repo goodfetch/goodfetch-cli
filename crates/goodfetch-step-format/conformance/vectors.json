@@ -1,0 +1,4897 @@
+{
+  "rule": "Canonical conformance vectors for steps.json (format = \"1\"), 3-file step-list Recipe split (goodfetch-cloud.toml + steps.json + optional input.schema.json), identity preservation across rename/reorder/name reuse, and legacy #1514 crawl.json import.",
+  "schema": "schema/steps.schema.json",
+  "vectors": [
+    {
+      "name": "valid-minimal-collie",
+      "description": "Valid action-only Collie step list with stable IDs, Target fingerprint, and Effect mark",
+      "document": {
+        "format": "1",
+        "steps": [
+          {
+            "id": "st_submit_1",
+            "name": "submit_form",
+            "do": [
+              {
+                "id": "ac_go_1",
+                "kind": "go",
+                "url": "https://shop.test/contact"
+              },
+              {
+                "id": "ac_click_1",
+                "kind": "click",
+                "target": {
+                  "target_id": "tg_submit_btn",
+                  "fingerprint": {
+                    "kind": "button",
+                    "label": "Send",
+                    "text": "Send"
+                  },
+                  "frames": [],
+                  "ladder": [
+                    {
+                      "kind": "css",
+                      "value": "button[type=submit]"
+                    }
+                  ]
+                },
+                "effect": true
+              }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "valid": true,
+        "retrySleepSeconds": 0,
+        "runnableInV1": true,
+        "unmapped": []
+      }
+    },
+    {
+      "name": "valid-foxhound-crawl",
+      "description": "Valid Foxhound crawl step list with URL/URL-list/secret domains, RE2 patterns, finite pageCap, stable IDs and Target fingerprints",
+      "document": {
+        "format": "1",
+        "seeds": [
+          {
+            "input": {
+              "name": "start_urls",
+              "type": "list",
+              "label": "Start addresses",
+              "required": true,
+              "domains": [
+                "shop.test"
+              ],
+              "default": [
+                "https://shop.test/list"
+              ]
+            },
+            "label": "list"
+          }
+        ],
+        "steps": [
+          {
+            "id": "st_list_1",
+            "name": "list",
+            "follow": [
+              {
+                "links": "a.product",
+                "label": "detail",
+                "include": [
+                  "^/p/[0-9]+$"
+                ],
+                "exclude": [
+                  "^/p/0$"
+                ]
+              }
+            ],
+            "paginate": {
+              "by": "next link",
+              "links": "a[rel=next]",
+              "cap": 50
+            }
+          },
+          {
+            "id": "st_detail_1",
+            "name": "detail",
+            "do": [
+              {
+                "id": "ac_go_custom",
+                "kind": "go",
+                "url": "%entry_url%",
+                "input": {
+                  "name": "entry_url",
+                  "type": "url",
+                  "label": "Entry address",
+                  "required": false,
+                  "domains": [
+                    "shop.test"
+                  ],
+                  "default": "https://shop.test/p/1"
+                }
+              },
+              {
+                "id": "ac_fill_pw",
+                "kind": "fill",
+                "target": {
+                  "target_id": "tg_pw_box",
+                  "fingerprint": {
+                    "kind": "textbox",
+                    "label": "Password",
+                    "text": null
+                  },
+                  "frames": [],
+                  "ladder": [
+                    {
+                      "kind": "css",
+                      "value": "input[type=password]"
+                    }
+                  ]
+                },
+                "value": "%shop_password%",
+                "input": {
+                  "name": "shop_password",
+                  "type": "secret",
+                  "label": "Shop password",
+                  "domains": [
+                    "shop.test"
+                  ]
+                }
+              }
+            ],
+            "extract": [
+              {
+                "dataset": "products",
+                "fields": {
+                  "title": {
+                    "id": "fd_title_1",
+                    "target_id": "tg_title_1",
+                    "frames": [],
+                    "ladder": [
+                      {
+                        "kind": "css",
+                        "value": "h1"
+                      }
+                    ],
+                    "read": {
+                      "kind": "text"
+                    },
+                    "type": "text",
+                    "required": true,
+                    "clean": [],
+                    "identifies": false,
+                    "fingerprint": {
+                      "kind": "heading",
+                      "label": "Kettle",
+                      "text": "Kettle"
+                    }
+                  },
+                  "price": {
+                    "id": "fd_price_1",
+                    "target_id": "tg_price_1",
+                    "frames": [],
+                    "ladder": [
+                      {
+                        "kind": "css",
+                        "value": ".price"
+                      }
+                    ],
+                    "read": {
+                      "kind": "text"
+                    },
+                    "type": "number",
+                    "required": true,
+                    "clean": [
+                      {
+                        "kind": "keep match",
+                        "pattern": "\\d+(?:[.,]\\d+)?"
+                      },
+                      {
+                        "kind": "number",
+                        "decimal": "."
+                      }
+                    ],
+                    "identifies": false,
+                    "fingerprint": {
+                      "kind": "span",
+                      "label": null,
+                      "text": "€12.50"
+                    }
+                  },
+                  "page_url": {
+                    "id": "fd_url_1",
+                    "context": "url",
+                    "type": "url",
+                    "required": true,
+                    "clean": [],
+                    "identifies": true
+                  }
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "valid": true,
+        "retrySleepSeconds": 0,
+        "runnableInV1": true,
+        "unmapped": []
+      }
+    },
+    {
+      "name": "valid-retry-sleep-600s",
+      "description": "Accepted 600-second cumulative on_error retry sleep split across retries, steps, and actions",
+      "document": {
+        "format": "1",
+        "steps": [
+          {
+            "id": "st_retry_1",
+            "name": "first",
+            "on_error": {
+              "retries": 2,
+              "every": 60,
+              "then": "skip"
+            },
+            "do": [
+              {
+                "id": "ac_r_1",
+                "kind": "go",
+                "url": "https://shop.test/a",
+                "on_error": {
+                  "retries": 3,
+                  "every": 40,
+                  "then": "skip"
+                }
+              },
+              {
+                "id": "ac_r_2",
+                "kind": "click",
+                "target": {
+                  "target_id": "tg_r_1",
+                  "frames": [],
+                  "ladder": [
+                    {
+                      "kind": "css",
+                      "value": "button.a"
+                    }
+                  ]
+                },
+                "on_error": {
+                  "retries": 4,
+                  "every": 30,
+                  "then": "stop"
+                }
+              }
+            ]
+          },
+          {
+            "id": "st_retry_2",
+            "name": "second",
+            "on_error": {
+              "retries": 3,
+              "every": 50,
+              "then": "skip"
+            },
+            "do": [
+              {
+                "id": "ac_r_3",
+                "kind": "click",
+                "target": {
+                  "target_id": "tg_r_2",
+                  "frames": [],
+                  "ladder": [
+                    {
+                      "kind": "css",
+                      "value": "button.b"
+                    }
+                  ]
+                },
+                "on_error": {
+                  "retries": 3,
+                  "every": 30,
+                  "then": "ask a person"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "valid": true,
+        "retrySleepSeconds": 600,
+        "runnableInV1": true,
+        "unmapped": []
+      }
+    },
+    {
+      "name": "reject-retry-sleep-601s",
+      "description": "Rejected 601-second cumulative on_error retry sleep split across retries, steps, and actions",
+      "document": {
+        "format": "1",
+        "steps": [
+          {
+            "id": "st_retry_1",
+            "name": "first",
+            "on_error": {
+              "retries": 2,
+              "every": 60,
+              "then": "skip"
+            },
+            "do": [
+              {
+                "id": "ac_r_1",
+                "kind": "go",
+                "url": "https://shop.test/a",
+                "on_error": {
+                  "retries": 3,
+                  "every": 40,
+                  "then": "skip"
+                }
+              },
+              {
+                "id": "ac_r_2",
+                "kind": "click",
+                "target": {
+                  "target_id": "tg_r_1",
+                  "frames": [],
+                  "ladder": [
+                    {
+                      "kind": "css",
+                      "value": "button.a"
+                    }
+                  ]
+                },
+                "on_error": {
+                  "retries": 4,
+                  "every": 30,
+                  "then": "stop"
+                }
+              }
+            ]
+          },
+          {
+            "id": "st_retry_2",
+            "name": "second",
+            "on_error": {
+              "retries": 3,
+              "every": 50,
+              "then": "skip"
+            },
+            "do": [
+              {
+                "id": "ac_r_3",
+                "kind": "click",
+                "target": {
+                  "target_id": "tg_r_2",
+                  "frames": [],
+                  "ladder": [
+                    {
+                      "kind": "css",
+                      "value": "button.b"
+                    }
+                  ]
+                },
+                "on_error": {
+                  "retries": 3,
+                  "every": 30,
+                  "then": "ask a person"
+                }
+              },
+              {
+                "id": "ac_r_4",
+                "kind": "switch tab",
+                "to": "first",
+                "on_error": {
+                  "retries": 1,
+                  "every": 1,
+                  "then": "skip"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "valid": false,
+        "errorMatch": "maxRetrySleepSecondsPerRun"
+      }
+    },
+    {
+      "name": "reject-max-steps-101",
+      "description": "Rejected step list exceeding default stepList.maxSteps (100)",
+      "document": {
+        "format": "1",
+        "steps": [
+          {
+            "id": "st_s_1",
+            "name": "s_1"
+          },
+          {
+            "id": "st_s_2",
+            "name": "s_2"
+          },
+          {
+            "id": "st_s_3",
+            "name": "s_3"
+          },
+          {
+            "id": "st_s_4",
+            "name": "s_4"
+          },
+          {
+            "id": "st_s_5",
+            "name": "s_5"
+          },
+          {
+            "id": "st_s_6",
+            "name": "s_6"
+          },
+          {
+            "id": "st_s_7",
+            "name": "s_7"
+          },
+          {
+            "id": "st_s_8",
+            "name": "s_8"
+          },
+          {
+            "id": "st_s_9",
+            "name": "s_9"
+          },
+          {
+            "id": "st_s_10",
+            "name": "s_10"
+          },
+          {
+            "id": "st_s_11",
+            "name": "s_11"
+          },
+          {
+            "id": "st_s_12",
+            "name": "s_12"
+          },
+          {
+            "id": "st_s_13",
+            "name": "s_13"
+          },
+          {
+            "id": "st_s_14",
+            "name": "s_14"
+          },
+          {
+            "id": "st_s_15",
+            "name": "s_15"
+          },
+          {
+            "id": "st_s_16",
+            "name": "s_16"
+          },
+          {
+            "id": "st_s_17",
+            "name": "s_17"
+          },
+          {
+            "id": "st_s_18",
+            "name": "s_18"
+          },
+          {
+            "id": "st_s_19",
+            "name": "s_19"
+          },
+          {
+            "id": "st_s_20",
+            "name": "s_20"
+          },
+          {
+            "id": "st_s_21",
+            "name": "s_21"
+          },
+          {
+            "id": "st_s_22",
+            "name": "s_22"
+          },
+          {
+            "id": "st_s_23",
+            "name": "s_23"
+          },
+          {
+            "id": "st_s_24",
+            "name": "s_24"
+          },
+          {
+            "id": "st_s_25",
+            "name": "s_25"
+          },
+          {
+            "id": "st_s_26",
+            "name": "s_26"
+          },
+          {
+            "id": "st_s_27",
+            "name": "s_27"
+          },
+          {
+            "id": "st_s_28",
+            "name": "s_28"
+          },
+          {
+            "id": "st_s_29",
+            "name": "s_29"
+          },
+          {
+            "id": "st_s_30",
+            "name": "s_30"
+          },
+          {
+            "id": "st_s_31",
+            "name": "s_31"
+          },
+          {
+            "id": "st_s_32",
+            "name": "s_32"
+          },
+          {
+            "id": "st_s_33",
+            "name": "s_33"
+          },
+          {
+            "id": "st_s_34",
+            "name": "s_34"
+          },
+          {
+            "id": "st_s_35",
+            "name": "s_35"
+          },
+          {
+            "id": "st_s_36",
+            "name": "s_36"
+          },
+          {
+            "id": "st_s_37",
+            "name": "s_37"
+          },
+          {
+            "id": "st_s_38",
+            "name": "s_38"
+          },
+          {
+            "id": "st_s_39",
+            "name": "s_39"
+          },
+          {
+            "id": "st_s_40",
+            "name": "s_40"
+          },
+          {
+            "id": "st_s_41",
+            "name": "s_41"
+          },
+          {
+            "id": "st_s_42",
+            "name": "s_42"
+          },
+          {
+            "id": "st_s_43",
+            "name": "s_43"
+          },
+          {
+            "id": "st_s_44",
+            "name": "s_44"
+          },
+          {
+            "id": "st_s_45",
+            "name": "s_45"
+          },
+          {
+            "id": "st_s_46",
+            "name": "s_46"
+          },
+          {
+            "id": "st_s_47",
+            "name": "s_47"
+          },
+          {
+            "id": "st_s_48",
+            "name": "s_48"
+          },
+          {
+            "id": "st_s_49",
+            "name": "s_49"
+          },
+          {
+            "id": "st_s_50",
+            "name": "s_50"
+          },
+          {
+            "id": "st_s_51",
+            "name": "s_51"
+          },
+          {
+            "id": "st_s_52",
+            "name": "s_52"
+          },
+          {
+            "id": "st_s_53",
+            "name": "s_53"
+          },
+          {
+            "id": "st_s_54",
+            "name": "s_54"
+          },
+          {
+            "id": "st_s_55",
+            "name": "s_55"
+          },
+          {
+            "id": "st_s_56",
+            "name": "s_56"
+          },
+          {
+            "id": "st_s_57",
+            "name": "s_57"
+          },
+          {
+            "id": "st_s_58",
+            "name": "s_58"
+          },
+          {
+            "id": "st_s_59",
+            "name": "s_59"
+          },
+          {
+            "id": "st_s_60",
+            "name": "s_60"
+          },
+          {
+            "id": "st_s_61",
+            "name": "s_61"
+          },
+          {
+            "id": "st_s_62",
+            "name": "s_62"
+          },
+          {
+            "id": "st_s_63",
+            "name": "s_63"
+          },
+          {
+            "id": "st_s_64",
+            "name": "s_64"
+          },
+          {
+            "id": "st_s_65",
+            "name": "s_65"
+          },
+          {
+            "id": "st_s_66",
+            "name": "s_66"
+          },
+          {
+            "id": "st_s_67",
+            "name": "s_67"
+          },
+          {
+            "id": "st_s_68",
+            "name": "s_68"
+          },
+          {
+            "id": "st_s_69",
+            "name": "s_69"
+          },
+          {
+            "id": "st_s_70",
+            "name": "s_70"
+          },
+          {
+            "id": "st_s_71",
+            "name": "s_71"
+          },
+          {
+            "id": "st_s_72",
+            "name": "s_72"
+          },
+          {
+            "id": "st_s_73",
+            "name": "s_73"
+          },
+          {
+            "id": "st_s_74",
+            "name": "s_74"
+          },
+          {
+            "id": "st_s_75",
+            "name": "s_75"
+          },
+          {
+            "id": "st_s_76",
+            "name": "s_76"
+          },
+          {
+            "id": "st_s_77",
+            "name": "s_77"
+          },
+          {
+            "id": "st_s_78",
+            "name": "s_78"
+          },
+          {
+            "id": "st_s_79",
+            "name": "s_79"
+          },
+          {
+            "id": "st_s_80",
+            "name": "s_80"
+          },
+          {
+            "id": "st_s_81",
+            "name": "s_81"
+          },
+          {
+            "id": "st_s_82",
+            "name": "s_82"
+          },
+          {
+            "id": "st_s_83",
+            "name": "s_83"
+          },
+          {
+            "id": "st_s_84",
+            "name": "s_84"
+          },
+          {
+            "id": "st_s_85",
+            "name": "s_85"
+          },
+          {
+            "id": "st_s_86",
+            "name": "s_86"
+          },
+          {
+            "id": "st_s_87",
+            "name": "s_87"
+          },
+          {
+            "id": "st_s_88",
+            "name": "s_88"
+          },
+          {
+            "id": "st_s_89",
+            "name": "s_89"
+          },
+          {
+            "id": "st_s_90",
+            "name": "s_90"
+          },
+          {
+            "id": "st_s_91",
+            "name": "s_91"
+          },
+          {
+            "id": "st_s_92",
+            "name": "s_92"
+          },
+          {
+            "id": "st_s_93",
+            "name": "s_93"
+          },
+          {
+            "id": "st_s_94",
+            "name": "s_94"
+          },
+          {
+            "id": "st_s_95",
+            "name": "s_95"
+          },
+          {
+            "id": "st_s_96",
+            "name": "s_96"
+          },
+          {
+            "id": "st_s_97",
+            "name": "s_97"
+          },
+          {
+            "id": "st_s_98",
+            "name": "s_98"
+          },
+          {
+            "id": "st_s_99",
+            "name": "s_99"
+          },
+          {
+            "id": "st_s_100",
+            "name": "s_100"
+          },
+          {
+            "id": "st_s_101",
+            "name": "s_101"
+          }
+        ]
+      },
+      "expected": {
+        "valid": false,
+        "errorMatch": "100"
+      }
+    },
+    {
+      "name": "reject-max-actions-per-step-101",
+      "description": "Rejected step exceeding default stepList.maxActionsPerStep (100)",
+      "document": {
+        "format": "1",
+        "steps": [
+          {
+            "id": "st_many_actions",
+            "name": "many_actions",
+            "do": [
+              {
+                "id": "ac_a_1",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_2",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_3",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_4",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_5",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_6",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_7",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_8",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_9",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_10",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_11",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_12",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_13",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_14",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_15",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_16",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_17",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_18",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_19",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_20",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_21",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_22",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_23",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_24",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_25",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_26",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_27",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_28",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_29",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_30",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_31",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_32",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_33",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_34",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_35",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_36",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_37",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_38",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_39",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_40",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_41",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_42",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_43",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_44",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_45",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_46",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_47",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_48",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_49",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_50",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_51",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_52",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_53",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_54",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_55",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_56",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_57",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_58",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_59",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_60",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_61",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_62",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_63",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_64",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_65",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_66",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_67",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_68",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_69",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_70",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_71",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_72",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_73",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_74",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_75",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_76",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_77",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_78",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_79",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_80",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_81",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_82",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_83",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_84",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_85",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_86",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_87",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_88",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_89",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_90",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_91",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_92",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_93",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_94",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_95",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_96",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_97",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_98",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_99",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_100",
+                "kind": "switch tab",
+                "to": "first"
+              },
+              {
+                "id": "ac_a_101",
+                "kind": "switch tab",
+                "to": "first"
+              }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "valid": false,
+        "errorMatch": "100"
+      }
+    },
+    {
+      "name": "reject-max-extracts-per-step-201",
+      "description": "Rejected step extracting 201 fields exceeding default stepList.maxExtractsPerStep (200)",
+      "document": {
+        "format": "1",
+        "steps": [
+          {
+            "id": "st_many_extracts",
+            "name": "many_extracts",
+            "extract": [
+              {
+                "dataset": "wide",
+                "fields": {
+                  "f_1": {
+                    "id": "fd_f_1",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_2": {
+                    "id": "fd_f_2",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_3": {
+                    "id": "fd_f_3",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_4": {
+                    "id": "fd_f_4",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_5": {
+                    "id": "fd_f_5",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_6": {
+                    "id": "fd_f_6",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_7": {
+                    "id": "fd_f_7",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_8": {
+                    "id": "fd_f_8",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_9": {
+                    "id": "fd_f_9",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_10": {
+                    "id": "fd_f_10",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_11": {
+                    "id": "fd_f_11",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_12": {
+                    "id": "fd_f_12",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_13": {
+                    "id": "fd_f_13",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_14": {
+                    "id": "fd_f_14",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_15": {
+                    "id": "fd_f_15",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_16": {
+                    "id": "fd_f_16",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_17": {
+                    "id": "fd_f_17",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_18": {
+                    "id": "fd_f_18",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_19": {
+                    "id": "fd_f_19",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_20": {
+                    "id": "fd_f_20",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_21": {
+                    "id": "fd_f_21",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_22": {
+                    "id": "fd_f_22",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_23": {
+                    "id": "fd_f_23",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_24": {
+                    "id": "fd_f_24",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_25": {
+                    "id": "fd_f_25",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_26": {
+                    "id": "fd_f_26",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_27": {
+                    "id": "fd_f_27",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_28": {
+                    "id": "fd_f_28",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_29": {
+                    "id": "fd_f_29",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_30": {
+                    "id": "fd_f_30",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_31": {
+                    "id": "fd_f_31",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_32": {
+                    "id": "fd_f_32",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_33": {
+                    "id": "fd_f_33",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_34": {
+                    "id": "fd_f_34",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_35": {
+                    "id": "fd_f_35",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_36": {
+                    "id": "fd_f_36",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_37": {
+                    "id": "fd_f_37",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_38": {
+                    "id": "fd_f_38",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_39": {
+                    "id": "fd_f_39",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_40": {
+                    "id": "fd_f_40",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_41": {
+                    "id": "fd_f_41",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_42": {
+                    "id": "fd_f_42",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_43": {
+                    "id": "fd_f_43",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_44": {
+                    "id": "fd_f_44",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_45": {
+                    "id": "fd_f_45",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_46": {
+                    "id": "fd_f_46",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_47": {
+                    "id": "fd_f_47",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_48": {
+                    "id": "fd_f_48",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_49": {
+                    "id": "fd_f_49",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_50": {
+                    "id": "fd_f_50",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_51": {
+                    "id": "fd_f_51",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_52": {
+                    "id": "fd_f_52",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_53": {
+                    "id": "fd_f_53",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_54": {
+                    "id": "fd_f_54",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_55": {
+                    "id": "fd_f_55",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_56": {
+                    "id": "fd_f_56",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_57": {
+                    "id": "fd_f_57",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_58": {
+                    "id": "fd_f_58",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_59": {
+                    "id": "fd_f_59",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_60": {
+                    "id": "fd_f_60",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_61": {
+                    "id": "fd_f_61",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_62": {
+                    "id": "fd_f_62",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_63": {
+                    "id": "fd_f_63",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_64": {
+                    "id": "fd_f_64",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_65": {
+                    "id": "fd_f_65",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_66": {
+                    "id": "fd_f_66",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_67": {
+                    "id": "fd_f_67",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_68": {
+                    "id": "fd_f_68",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_69": {
+                    "id": "fd_f_69",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_70": {
+                    "id": "fd_f_70",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_71": {
+                    "id": "fd_f_71",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_72": {
+                    "id": "fd_f_72",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_73": {
+                    "id": "fd_f_73",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_74": {
+                    "id": "fd_f_74",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_75": {
+                    "id": "fd_f_75",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_76": {
+                    "id": "fd_f_76",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_77": {
+                    "id": "fd_f_77",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_78": {
+                    "id": "fd_f_78",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_79": {
+                    "id": "fd_f_79",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_80": {
+                    "id": "fd_f_80",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_81": {
+                    "id": "fd_f_81",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_82": {
+                    "id": "fd_f_82",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_83": {
+                    "id": "fd_f_83",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_84": {
+                    "id": "fd_f_84",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_85": {
+                    "id": "fd_f_85",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_86": {
+                    "id": "fd_f_86",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_87": {
+                    "id": "fd_f_87",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_88": {
+                    "id": "fd_f_88",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_89": {
+                    "id": "fd_f_89",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_90": {
+                    "id": "fd_f_90",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_91": {
+                    "id": "fd_f_91",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_92": {
+                    "id": "fd_f_92",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_93": {
+                    "id": "fd_f_93",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_94": {
+                    "id": "fd_f_94",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_95": {
+                    "id": "fd_f_95",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_96": {
+                    "id": "fd_f_96",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_97": {
+                    "id": "fd_f_97",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_98": {
+                    "id": "fd_f_98",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_99": {
+                    "id": "fd_f_99",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_100": {
+                    "id": "fd_f_100",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_101": {
+                    "id": "fd_f_101",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_102": {
+                    "id": "fd_f_102",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_103": {
+                    "id": "fd_f_103",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_104": {
+                    "id": "fd_f_104",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_105": {
+                    "id": "fd_f_105",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_106": {
+                    "id": "fd_f_106",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_107": {
+                    "id": "fd_f_107",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_108": {
+                    "id": "fd_f_108",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_109": {
+                    "id": "fd_f_109",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_110": {
+                    "id": "fd_f_110",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_111": {
+                    "id": "fd_f_111",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_112": {
+                    "id": "fd_f_112",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_113": {
+                    "id": "fd_f_113",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_114": {
+                    "id": "fd_f_114",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_115": {
+                    "id": "fd_f_115",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_116": {
+                    "id": "fd_f_116",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_117": {
+                    "id": "fd_f_117",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_118": {
+                    "id": "fd_f_118",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_119": {
+                    "id": "fd_f_119",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_120": {
+                    "id": "fd_f_120",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_121": {
+                    "id": "fd_f_121",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_122": {
+                    "id": "fd_f_122",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_123": {
+                    "id": "fd_f_123",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_124": {
+                    "id": "fd_f_124",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_125": {
+                    "id": "fd_f_125",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_126": {
+                    "id": "fd_f_126",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_127": {
+                    "id": "fd_f_127",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_128": {
+                    "id": "fd_f_128",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_129": {
+                    "id": "fd_f_129",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_130": {
+                    "id": "fd_f_130",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_131": {
+                    "id": "fd_f_131",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_132": {
+                    "id": "fd_f_132",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_133": {
+                    "id": "fd_f_133",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_134": {
+                    "id": "fd_f_134",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_135": {
+                    "id": "fd_f_135",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_136": {
+                    "id": "fd_f_136",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_137": {
+                    "id": "fd_f_137",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_138": {
+                    "id": "fd_f_138",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_139": {
+                    "id": "fd_f_139",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_140": {
+                    "id": "fd_f_140",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_141": {
+                    "id": "fd_f_141",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_142": {
+                    "id": "fd_f_142",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_143": {
+                    "id": "fd_f_143",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_144": {
+                    "id": "fd_f_144",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_145": {
+                    "id": "fd_f_145",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_146": {
+                    "id": "fd_f_146",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_147": {
+                    "id": "fd_f_147",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_148": {
+                    "id": "fd_f_148",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_149": {
+                    "id": "fd_f_149",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_150": {
+                    "id": "fd_f_150",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_151": {
+                    "id": "fd_f_151",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_152": {
+                    "id": "fd_f_152",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_153": {
+                    "id": "fd_f_153",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_154": {
+                    "id": "fd_f_154",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_155": {
+                    "id": "fd_f_155",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_156": {
+                    "id": "fd_f_156",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_157": {
+                    "id": "fd_f_157",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_158": {
+                    "id": "fd_f_158",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_159": {
+                    "id": "fd_f_159",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_160": {
+                    "id": "fd_f_160",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_161": {
+                    "id": "fd_f_161",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_162": {
+                    "id": "fd_f_162",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_163": {
+                    "id": "fd_f_163",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_164": {
+                    "id": "fd_f_164",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_165": {
+                    "id": "fd_f_165",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_166": {
+                    "id": "fd_f_166",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_167": {
+                    "id": "fd_f_167",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_168": {
+                    "id": "fd_f_168",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_169": {
+                    "id": "fd_f_169",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_170": {
+                    "id": "fd_f_170",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_171": {
+                    "id": "fd_f_171",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_172": {
+                    "id": "fd_f_172",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_173": {
+                    "id": "fd_f_173",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_174": {
+                    "id": "fd_f_174",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_175": {
+                    "id": "fd_f_175",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_176": {
+                    "id": "fd_f_176",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_177": {
+                    "id": "fd_f_177",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_178": {
+                    "id": "fd_f_178",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_179": {
+                    "id": "fd_f_179",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_180": {
+                    "id": "fd_f_180",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_181": {
+                    "id": "fd_f_181",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_182": {
+                    "id": "fd_f_182",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_183": {
+                    "id": "fd_f_183",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_184": {
+                    "id": "fd_f_184",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_185": {
+                    "id": "fd_f_185",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_186": {
+                    "id": "fd_f_186",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_187": {
+                    "id": "fd_f_187",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_188": {
+                    "id": "fd_f_188",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_189": {
+                    "id": "fd_f_189",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_190": {
+                    "id": "fd_f_190",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_191": {
+                    "id": "fd_f_191",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_192": {
+                    "id": "fd_f_192",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_193": {
+                    "id": "fd_f_193",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_194": {
+                    "id": "fd_f_194",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_195": {
+                    "id": "fd_f_195",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_196": {
+                    "id": "fd_f_196",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_197": {
+                    "id": "fd_f_197",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_198": {
+                    "id": "fd_f_198",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_199": {
+                    "id": "fd_f_199",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_200": {
+                    "id": "fd_f_200",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "f_201": {
+                    "id": "fd_f_201",
+                    "context": "url",
+                    "type": "url",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  }
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "valid": false,
+        "errorMatch": "maxExtractsPerStep"
+      }
+    },
+    {
+      "name": "reject-page-cap-null",
+      "description": "Rejected unbounded pagination cap (null refused; stepList.maxPageCap requires finite integer)",
+      "document": {
+        "format": "1",
+        "steps": [
+          {
+            "id": "st_null_cap",
+            "name": "list",
+            "paginate": {
+              "by": "next link",
+              "links": "a.next",
+              "cap": null
+            }
+          }
+        ]
+      },
+      "expected": {
+        "valid": false,
+        "errorMatch": "expected number"
+      }
+    },
+    {
+      "name": "reject-page-cap-over-100000",
+      "description": "Rejected pagination cap exceeding stepList.maxPageCap (100,000)",
+      "document": {
+        "format": "1",
+        "steps": [
+          {
+            "id": "st_big_cap",
+            "name": "list",
+            "paginate": {
+              "by": "infinite scroll",
+              "cap": 100001
+            }
+          }
+        ]
+      },
+      "expected": {
+        "valid": false,
+        "errorMatch": "100000"
+      }
+    },
+    {
+      "name": "reject-url-input-missing-domains",
+      "description": "Rejected url input in steps.json missing mandatory declared domains",
+      "document": {
+        "format": "1",
+        "steps": [
+          {
+            "id": "st_url_nodom",
+            "name": "open",
+            "do": [
+              {
+                "id": "ac_go_nodom",
+                "kind": "go",
+                "url": "%start%",
+                "input": {
+                  "name": "start",
+                  "type": "url",
+                  "label": "Start",
+                  "default": "https://shop.test/"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "valid": false,
+        "errorMatch": "domains"
+      }
+    },
+    {
+      "name": "reject-url-input-default-outside-domains",
+      "description": "Rejected url input whose default URL escapes its declared domains",
+      "document": {
+        "format": "1",
+        "steps": [
+          {
+            "id": "st_url_escape",
+            "name": "open",
+            "do": [
+              {
+                "id": "ac_go_escape",
+                "kind": "go",
+                "url": "%start%",
+                "input": {
+                  "name": "start",
+                  "type": "url",
+                  "label": "Start",
+                  "domains": [
+                    "shop.test"
+                  ],
+                  "default": "https://evil.test/"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "valid": false,
+        "errorMatch": "shop.test"
+      }
+    },
+    {
+      "name": "reject-seed-url-list-missing-domains",
+      "description": "Rejected seed URL-list input missing mandatory declared domains",
+      "document": {
+        "format": "1",
+        "seeds": [
+          {
+            "input": {
+              "name": "pages",
+              "type": "list",
+              "label": "Pages",
+              "default": [
+                "https://shop.test/a"
+              ]
+            },
+            "label": "list"
+          }
+        ],
+        "steps": [
+          {
+            "id": "st_seed_nodom",
+            "name": "list"
+          }
+        ]
+      },
+      "expected": {
+        "valid": false,
+        "errorMatch": "domains"
+      }
+    },
+    {
+      "name": "reject-for-each-url-list-missing-domains",
+      "description": "Rejected for_each list input used in go action without declared domains",
+      "document": {
+        "format": "1",
+        "for_each": {
+          "input": {
+            "name": "pages",
+            "type": "list",
+            "label": "Pages",
+            "default": [
+              "https://shop.test/a"
+            ]
+          }
+        },
+        "steps": [
+          {
+            "id": "st_fe_nodom",
+            "name": "visit",
+            "do": [
+              {
+                "id": "ac_fe_go",
+                "kind": "go",
+                "url": "%pages%"
+              }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "valid": false,
+        "errorMatch": "domains"
+      }
+    },
+    {
+      "name": "valid-for-each-text-list-without-domains",
+      "description": "Accepted non-URL for_each text list used in fill action without domains",
+      "document": {
+        "format": "1",
+        "for_each": {
+          "input": {
+            "name": "skus",
+            "type": "list",
+            "label": "SKUs",
+            "default": [
+              "SKU-1",
+              "SKU-2"
+            ]
+          }
+        },
+        "steps": [
+          {
+            "id": "st_fe_text",
+            "name": "search",
+            "do": [
+              {
+                "id": "ac_fe_fill",
+                "kind": "fill",
+                "target": {
+                  "target_id": "tg_fe_box",
+                  "frames": [],
+                  "ladder": [
+                    {
+                      "kind": "css",
+                      "value": "input[name=q]"
+                    }
+                  ]
+                },
+                "value": "%skus%"
+              }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "valid": true,
+        "retrySleepSeconds": 0,
+        "runnableInV1": true,
+        "unmapped": []
+      }
+    },
+    {
+      "name": "reject-clean-regex-backreference",
+      "description": "Rejected non-linear regex backreference in clean keep match step",
+      "document": {
+        "format": "1",
+        "steps": [
+          {
+            "id": "st_re_1",
+            "name": "product",
+            "extract": [
+              {
+                "dataset": "products",
+                "fields": {
+                  "sku": {
+                    "id": "fd_re_1",
+                    "target_id": "tg_re_1",
+                    "frames": [],
+                    "ladder": [
+                      {
+                        "kind": "css",
+                        "value": ".sku"
+                      }
+                    ],
+                    "read": {
+                      "kind": "text"
+                    },
+                    "type": "text",
+                    "required": true,
+                    "clean": [
+                      {
+                        "kind": "keep match",
+                        "pattern": "(a+)\\1"
+                      }
+                    ],
+                    "identifies": false
+                  }
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "valid": false,
+        "errorMatch": "backreference"
+      }
+    },
+    {
+      "name": "reject-clean-regex-lookahead",
+      "description": "Rejected non-linear regex lookahead in clean keep match step",
+      "document": {
+        "format": "1",
+        "steps": [
+          {
+            "id": "st_re_2",
+            "name": "product",
+            "extract": [
+              {
+                "dataset": "products",
+                "fields": {
+                  "sku": {
+                    "id": "fd_re_2",
+                    "target_id": "tg_re_2",
+                    "frames": [],
+                    "ladder": [
+                      {
+                        "kind": "css",
+                        "value": ".sku"
+                      }
+                    ],
+                    "read": {
+                      "kind": "text"
+                    },
+                    "type": "text",
+                    "required": true,
+                    "clean": [
+                      {
+                        "kind": "keep match",
+                        "pattern": "foo(?=bar)"
+                      }
+                    ],
+                    "identifies": false
+                  }
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "valid": false,
+        "errorMatch": "Lookahead"
+      }
+    },
+    {
+      "name": "reject-url-pattern-lookbehind",
+      "description": "Rejected non-linear regex lookbehind in follow urlPatterns",
+      "document": {
+        "format": "1",
+        "steps": [
+          {
+            "id": "st_re_3",
+            "name": "list",
+            "follow": [
+              {
+                "links": "a",
+                "label": "detail",
+                "include": [
+                  "(?<=a)b"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "valid": false,
+        "errorMatch": "Lookbehind"
+      }
+    },
+    {
+      "name": "reject-missing-step-id",
+      "description": "Rejected step missing required stable non-positional id",
+      "document": {
+        "format": "1",
+        "steps": [
+          {
+            "name": "list"
+          }
+        ]
+      },
+      "expected": {
+        "valid": false,
+        "errorMatch": "expected string"
+      }
+    },
+    {
+      "name": "reject-duplicate-step-id",
+      "description": "Rejected duplicate step id across steps",
+      "document": {
+        "format": "1",
+        "steps": [
+          {
+            "id": "st_dup",
+            "name": "list"
+          },
+          {
+            "id": "st_dup",
+            "name": "detail"
+          }
+        ]
+      },
+      "expected": {
+        "valid": false,
+        "errorMatch": "Duplicate step id"
+      }
+    },
+    {
+      "name": "reject-duplicate-action-id-across-steps",
+      "description": "Rejected duplicate action id across different steps",
+      "document": {
+        "format": "1",
+        "steps": [
+          {
+            "id": "st_1",
+            "name": "one",
+            "do": [
+              {
+                "id": "ac_dup",
+                "kind": "switch tab",
+                "to": "first"
+              }
+            ]
+          },
+          {
+            "id": "st_2",
+            "name": "two",
+            "do": [
+              {
+                "id": "ac_dup",
+                "kind": "switch tab",
+                "to": "newest"
+              }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "valid": false,
+        "errorMatch": "Duplicate action id"
+      }
+    },
+    {
+      "name": "reject-duplicate-field-id",
+      "description": "Rejected duplicate field id across fields",
+      "document": {
+        "format": "1",
+        "steps": [
+          {
+            "id": "st_1",
+            "name": "detail",
+            "extract": [
+              {
+                "dataset": "products",
+                "fields": {
+                  "title": {
+                    "id": "fd_dup",
+                    "target_id": "tg_1",
+                    "frames": [],
+                    "ladder": [
+                      {
+                        "kind": "css",
+                        "value": "h1"
+                      }
+                    ],
+                    "read": {
+                      "kind": "text"
+                    },
+                    "type": "text",
+                    "required": true,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "price": {
+                    "id": "fd_dup",
+                    "target_id": "tg_2",
+                    "frames": [],
+                    "ladder": [
+                      {
+                        "kind": "css",
+                        "value": ".price"
+                      }
+                    ],
+                    "read": {
+                      "kind": "text"
+                    },
+                    "type": "text",
+                    "required": true,
+                    "clean": [],
+                    "identifies": false
+                  }
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "valid": false,
+        "errorMatch": "Duplicate field id"
+      }
+    },
+    {
+      "name": "reject-missing-target-id",
+      "description": "Rejected actionTarget missing required target_id",
+      "document": {
+        "format": "1",
+        "steps": [
+          {
+            "id": "st_1",
+            "name": "one",
+            "do": [
+              {
+                "id": "ac_1",
+                "kind": "click",
+                "target": {
+                  "frames": [],
+                  "ladder": [
+                    {
+                      "kind": "css",
+                      "value": "button"
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "valid": false,
+        "errorMatch": "expected string"
+      }
+    },
+    {
+      "name": "reject-duplicate-target-id-across-field-and-action",
+      "description": "Rejected duplicate target_id shared between an actionTarget and an elementField",
+      "document": {
+        "format": "1",
+        "steps": [
+          {
+            "id": "st_1",
+            "name": "detail",
+            "do": [
+              {
+                "id": "ac_1",
+                "kind": "click",
+                "target": {
+                  "target_id": "tg_shared",
+                  "frames": [],
+                  "ladder": [
+                    {
+                      "kind": "css",
+                      "value": "button.buy"
+                    }
+                  ]
+                }
+              }
+            ],
+            "extract": [
+              {
+                "dataset": "products",
+                "fields": {
+                  "title": {
+                    "id": "fd_1",
+                    "target_id": "tg_shared",
+                    "frames": [],
+                    "ladder": [
+                      {
+                        "kind": "css",
+                        "value": "h1"
+                      }
+                    ],
+                    "read": {
+                      "kind": "text"
+                    },
+                    "type": "text",
+                    "required": true,
+                    "clean": [],
+                    "identifies": false
+                  }
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "valid": false,
+        "errorMatch": "Duplicate target_id"
+      }
+    },
+    {
+      "name": "valid-all-12-v1-unmapped-constructs",
+      "description": "All 12 v1-unmapped constructs remain valid and saveable in Drafts while clearly flagged not runnable in v1",
+      "document": {
+        "format": "1",
+        "steps": [
+          {
+            "id": "st_unmapped_1",
+            "name": "unmapped_showcase",
+            "do": [
+              {
+                "id": "ac_hover",
+                "kind": "hover",
+                "target": {
+                  "target_id": "tg_hover",
+                  "frames": [
+                    {
+                      "kind": "css",
+                      "value": "iframe#checkout"
+                    }
+                  ],
+                  "ladder": [
+                    {
+                      "kind": "role",
+                      "role": "button",
+                      "name": "Preview"
+                    }
+                  ]
+                }
+              },
+              {
+                "id": "ac_choose",
+                "kind": "choose",
+                "target": {
+                  "target_id": "tg_choose",
+                  "frames": [],
+                  "ladder": [
+                    {
+                      "kind": "css",
+                      "value": "select#size"
+                    }
+                  ]
+                },
+                "option": "Large"
+              },
+              {
+                "id": "ac_check",
+                "kind": "check",
+                "target": {
+                  "target_id": "tg_check",
+                  "frames": [],
+                  "ladder": [
+                    {
+                      "kind": "css",
+                      "value": "input#terms"
+                    }
+                  ]
+                },
+                "checked": true
+              },
+              {
+                "id": "ac_upload",
+                "kind": "upload",
+                "target": {
+                  "target_id": "tg_upload",
+                  "frames": [],
+                  "ladder": [
+                    {
+                      "kind": "css",
+                      "value": "input[type=file]"
+                    }
+                  ]
+                },
+                "file": "invoice.pdf"
+              },
+              {
+                "id": "ac_wait_enabled",
+                "kind": "wait for element",
+                "target": {
+                  "target_id": "tg_wait_enabled",
+                  "frames": [],
+                  "ladder": [
+                    {
+                      "kind": "css",
+                      "value": "button.save"
+                    }
+                  ]
+                },
+                "state": "enabled"
+              },
+              {
+                "id": "ac_expect",
+                "kind": "expect",
+                "target": {
+                  "target_id": "tg_expect",
+                  "frames": [],
+                  "ladder": [
+                    {
+                      "kind": "css",
+                      "value": ".confirmation"
+                    }
+                  ]
+                },
+                "contains": "Saved"
+              }
+            ],
+            "files": [
+              {
+                "keep": "screenshot",
+                "name": "page_shot",
+                "of": null
+              },
+              {
+                "keep": "pdf",
+                "name": "receipt_pdf"
+              }
+            ],
+            "extract": [
+              {
+                "dataset": "items",
+                "fields": {
+                  "raw_html": {
+                    "id": "fd_html",
+                    "target_id": "tg_html",
+                    "frames": [],
+                    "ladder": [
+                      {
+                        "kind": "css",
+                        "value": ".body"
+                      }
+                    ],
+                    "read": {
+                      "kind": "html"
+                    },
+                    "type": "text",
+                    "required": true,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "ai_summary": {
+                    "id": "fd_ai",
+                    "context": "model",
+                    "instruction": "Summarise the listing",
+                    "model": "anthropic/claude-haiku-5-5",
+                    "per_run": 2400,
+                    "type": "text",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  },
+                  "json_ld_sku": {
+                    "id": "fd_data",
+                    "context": "data",
+                    "source": {
+                      "kind": "json-ld"
+                    },
+                    "path": "$.sku",
+                    "type": "text",
+                    "required": false,
+                    "clean": [],
+                    "identifies": false
+                  }
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "valid": true,
+        "retrySleepSeconds": 0,
+        "runnableInV1": false,
+        "unmapped": [
+          "hover",
+          "frames",
+          "role_locator",
+          "choose",
+          "check",
+          "upload",
+          "wait_enabled",
+          "live_expect",
+          "files_capture",
+          "html_read",
+          "runtime_ai_field",
+          "context_data_field"
+        ]
+      }
+    },
+    {
+      "name": "valid-v1-runnable-download-and-visible-wait",
+      "description": "Download files, visible waits, and url context fields are runnable in v1",
+      "document": {
+        "format": "1",
+        "steps": [
+          {
+            "id": "st_v1_ok",
+            "name": "v1_ok",
+            "do": [
+              {
+                "id": "ac_go",
+                "kind": "go",
+                "url": "https://shop.test/invoices"
+              },
+              {
+                "id": "ac_wait_vis",
+                "kind": "wait for element",
+                "target": {
+                  "target_id": "tg_wait_vis",
+                  "frames": [],
+                  "ladder": [
+                    {
+                      "kind": "css",
+                      "value": ".ready"
+                    }
+                  ]
+                },
+                "state": "visible"
+              },
+              {
+                "id": "ac_dl",
+                "kind": "download",
+                "target": {
+                  "target_id": "tg_dl",
+                  "frames": [],
+                  "ladder": [
+                    {
+                      "kind": "css",
+                      "value": "a.pdf"
+                    }
+                  ]
+                },
+                "name": "invoice"
+              }
+            ],
+            "files": [
+              {
+                "keep": "download",
+                "name": "invoice"
+              }
+            ],
+            "extract": [
+              {
+                "dataset": "invoices",
+                "fields": {
+                  "url": {
+                    "id": "fd_inv_url",
+                    "context": "url",
+                    "type": "url",
+                    "required": true,
+                    "clean": [],
+                    "identifies": true
+                  }
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "valid": true,
+        "retrySleepSeconds": 0,
+        "runnableInV1": true,
+        "unmapped": []
+      }
+    }
+  ],
+  "identity_cases": [
+    {
+      "name": "rename-preserves-field-and-target-identity",
+      "description": "Renaming a step and an extracted field preserves their stable step id, field id, and target_id",
+      "before": {
+        "format": "1",
+        "seeds": [
+          {
+            "input": {
+              "name": "start_urls",
+              "type": "list",
+              "label": "Start addresses",
+              "required": true,
+              "domains": [
+                "shop.test"
+              ],
+              "default": [
+                "https://shop.test/list"
+              ]
+            },
+            "label": "list"
+          }
+        ],
+        "steps": [
+          {
+            "id": "st_list_1",
+            "name": "list",
+            "follow": [
+              {
+                "links": "a.product",
+                "label": "detail",
+                "include": [
+                  "^/p/[0-9]+$"
+                ],
+                "exclude": [
+                  "^/p/0$"
+                ]
+              }
+            ],
+            "paginate": {
+              "by": "next link",
+              "links": "a[rel=next]",
+              "cap": 50
+            }
+          },
+          {
+            "id": "st_detail_1",
+            "name": "detail",
+            "do": [
+              {
+                "id": "ac_go_custom",
+                "kind": "go",
+                "url": "%entry_url%",
+                "input": {
+                  "name": "entry_url",
+                  "type": "url",
+                  "label": "Entry address",
+                  "required": false,
+                  "domains": [
+                    "shop.test"
+                  ],
+                  "default": "https://shop.test/p/1"
+                }
+              },
+              {
+                "id": "ac_fill_pw",
+                "kind": "fill",
+                "target": {
+                  "target_id": "tg_pw_box",
+                  "fingerprint": {
+                    "kind": "textbox",
+                    "label": "Password",
+                    "text": null
+                  },
+                  "frames": [],
+                  "ladder": [
+                    {
+                      "kind": "css",
+                      "value": "input[type=password]"
+                    }
+                  ]
+                },
+                "value": "%shop_password%",
+                "input": {
+                  "name": "shop_password",
+                  "type": "secret",
+                  "label": "Shop password",
+                  "domains": [
+                    "shop.test"
+                  ]
+                }
+              }
+            ],
+            "extract": [
+              {
+                "dataset": "products",
+                "fields": {
+                  "title": {
+                    "id": "fd_title_1",
+                    "target_id": "tg_title_1",
+                    "frames": [],
+                    "ladder": [
+                      {
+                        "kind": "css",
+                        "value": "h1"
+                      }
+                    ],
+                    "read": {
+                      "kind": "text"
+                    },
+                    "type": "text",
+                    "required": true,
+                    "clean": [],
+                    "identifies": false,
+                    "fingerprint": {
+                      "kind": "heading",
+                      "label": "Kettle",
+                      "text": "Kettle"
+                    }
+                  },
+                  "price": {
+                    "id": "fd_price_1",
+                    "target_id": "tg_price_1",
+                    "frames": [],
+                    "ladder": [
+                      {
+                        "kind": "css",
+                        "value": ".price"
+                      }
+                    ],
+                    "read": {
+                      "kind": "text"
+                    },
+                    "type": "number",
+                    "required": true,
+                    "clean": [
+                      {
+                        "kind": "keep match",
+                        "pattern": "\\d+(?:[.,]\\d+)?"
+                      },
+                      {
+                        "kind": "number",
+                        "decimal": "."
+                      }
+                    ],
+                    "identifies": false,
+                    "fingerprint": {
+                      "kind": "span",
+                      "label": null,
+                      "text": "€12.50"
+                    }
+                  },
+                  "page_url": {
+                    "id": "fd_url_1",
+                    "context": "url",
+                    "type": "url",
+                    "required": true,
+                    "clean": [],
+                    "identifies": true
+                  }
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "after": {
+        "format": "1",
+        "seeds": [
+          {
+            "input": {
+              "name": "start_urls",
+              "type": "list",
+              "label": "Start addresses",
+              "required": true,
+              "domains": [
+                "shop.test"
+              ],
+              "default": [
+                "https://shop.test/list"
+              ]
+            },
+            "label": "list"
+          }
+        ],
+        "steps": [
+          {
+            "id": "st_list_1",
+            "name": "list",
+            "follow": [
+              {
+                "links": "a.product",
+                "label": "item_page",
+                "include": [
+                  "^/p/[0-9]+$"
+                ],
+                "exclude": [
+                  "^/p/0$"
+                ]
+              }
+            ],
+            "paginate": {
+              "by": "next link",
+              "links": "a[rel=next]",
+              "cap": 50
+            }
+          },
+          {
+            "id": "st_detail_1",
+            "name": "item_page",
+            "do": [
+              {
+                "id": "ac_go_custom",
+                "kind": "go",
+                "url": "%entry_url%",
+                "input": {
+                  "name": "entry_url",
+                  "type": "url",
+                  "label": "Entry address",
+                  "required": false,
+                  "domains": [
+                    "shop.test"
+                  ],
+                  "default": "https://shop.test/p/1"
+                }
+              },
+              {
+                "id": "ac_fill_pw",
+                "kind": "fill",
+                "target": {
+                  "target_id": "tg_pw_box",
+                  "fingerprint": {
+                    "kind": "textbox",
+                    "label": "Password",
+                    "text": null
+                  },
+                  "frames": [],
+                  "ladder": [
+                    {
+                      "kind": "css",
+                      "value": "input[type=password]"
+                    }
+                  ]
+                },
+                "value": "%shop_password%",
+                "input": {
+                  "name": "shop_password",
+                  "type": "secret",
+                  "label": "Shop password",
+                  "domains": [
+                    "shop.test"
+                  ]
+                }
+              }
+            ],
+            "extract": [
+              {
+                "dataset": "products",
+                "fields": {
+                  "title": {
+                    "id": "fd_title_1",
+                    "target_id": "tg_title_1",
+                    "frames": [],
+                    "ladder": [
+                      {
+                        "kind": "css",
+                        "value": "h1"
+                      }
+                    ],
+                    "read": {
+                      "kind": "text"
+                    },
+                    "type": "text",
+                    "required": true,
+                    "clean": [],
+                    "identifies": false,
+                    "fingerprint": {
+                      "kind": "heading",
+                      "label": "Kettle",
+                      "text": "Kettle"
+                    }
+                  },
+                  "unit_price": {
+                    "id": "fd_price_1",
+                    "target_id": "tg_price_1",
+                    "frames": [],
+                    "ladder": [
+                      {
+                        "kind": "css",
+                        "value": ".price"
+                      }
+                    ],
+                    "read": {
+                      "kind": "text"
+                    },
+                    "type": "number",
+                    "required": true,
+                    "clean": [
+                      {
+                        "kind": "keep match",
+                        "pattern": "\\d+(?:[.,]\\d+)?"
+                      },
+                      {
+                        "kind": "number",
+                        "decimal": "."
+                      }
+                    ],
+                    "identifies": false,
+                    "fingerprint": {
+                      "kind": "span",
+                      "label": null,
+                      "text": "€12.50"
+                    }
+                  },
+                  "page_url": {
+                    "id": "fd_url_1",
+                    "context": "url",
+                    "type": "url",
+                    "required": true,
+                    "clean": [],
+                    "identifies": true
+                  }
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "valid": true,
+        "preservedStepIds": [
+          "st_list_1",
+          "st_detail_1"
+        ],
+        "preservedFieldIds": [
+          "fd_title_1",
+          "fd_price_1",
+          "fd_url_1"
+        ],
+        "preservedTargetIds": [
+          "tg_pw_box",
+          "tg_title_1",
+          "tg_price_1"
+        ],
+        "driftTargetId": "tg_price_1",
+        "driftStepId": "st_detail_1",
+        "driftFieldNameAfter": "unit_price"
+      }
+    },
+    {
+      "name": "reorder-preserves-field-and-target-identity",
+      "description": "Reordering steps, actions, and extracted fields preserves every stable id and target_id regardless of position",
+      "before": {
+        "format": "1",
+        "seeds": [
+          {
+            "input": {
+              "name": "start_urls",
+              "type": "list",
+              "label": "Start addresses",
+              "required": true,
+              "domains": [
+                "shop.test"
+              ],
+              "default": [
+                "https://shop.test/list"
+              ]
+            },
+            "label": "list"
+          }
+        ],
+        "steps": [
+          {
+            "id": "st_list_1",
+            "name": "list",
+            "follow": [
+              {
+                "links": "a.product",
+                "label": "detail",
+                "include": [
+                  "^/p/[0-9]+$"
+                ],
+                "exclude": [
+                  "^/p/0$"
+                ]
+              }
+            ],
+            "paginate": {
+              "by": "next link",
+              "links": "a[rel=next]",
+              "cap": 50
+            }
+          },
+          {
+            "id": "st_detail_1",
+            "name": "detail",
+            "do": [
+              {
+                "id": "ac_go_custom",
+                "kind": "go",
+                "url": "%entry_url%",
+                "input": {
+                  "name": "entry_url",
+                  "type": "url",
+                  "label": "Entry address",
+                  "required": false,
+                  "domains": [
+                    "shop.test"
+                  ],
+                  "default": "https://shop.test/p/1"
+                }
+              },
+              {
+                "id": "ac_fill_pw",
+                "kind": "fill",
+                "target": {
+                  "target_id": "tg_pw_box",
+                  "fingerprint": {
+                    "kind": "textbox",
+                    "label": "Password",
+                    "text": null
+                  },
+                  "frames": [],
+                  "ladder": [
+                    {
+                      "kind": "css",
+                      "value": "input[type=password]"
+                    }
+                  ]
+                },
+                "value": "%shop_password%",
+                "input": {
+                  "name": "shop_password",
+                  "type": "secret",
+                  "label": "Shop password",
+                  "domains": [
+                    "shop.test"
+                  ]
+                }
+              }
+            ],
+            "extract": [
+              {
+                "dataset": "products",
+                "fields": {
+                  "title": {
+                    "id": "fd_title_1",
+                    "target_id": "tg_title_1",
+                    "frames": [],
+                    "ladder": [
+                      {
+                        "kind": "css",
+                        "value": "h1"
+                      }
+                    ],
+                    "read": {
+                      "kind": "text"
+                    },
+                    "type": "text",
+                    "required": true,
+                    "clean": [],
+                    "identifies": false,
+                    "fingerprint": {
+                      "kind": "heading",
+                      "label": "Kettle",
+                      "text": "Kettle"
+                    }
+                  },
+                  "price": {
+                    "id": "fd_price_1",
+                    "target_id": "tg_price_1",
+                    "frames": [],
+                    "ladder": [
+                      {
+                        "kind": "css",
+                        "value": ".price"
+                      }
+                    ],
+                    "read": {
+                      "kind": "text"
+                    },
+                    "type": "number",
+                    "required": true,
+                    "clean": [
+                      {
+                        "kind": "keep match",
+                        "pattern": "\\d+(?:[.,]\\d+)?"
+                      },
+                      {
+                        "kind": "number",
+                        "decimal": "."
+                      }
+                    ],
+                    "identifies": false,
+                    "fingerprint": {
+                      "kind": "span",
+                      "label": null,
+                      "text": "€12.50"
+                    }
+                  },
+                  "page_url": {
+                    "id": "fd_url_1",
+                    "context": "url",
+                    "type": "url",
+                    "required": true,
+                    "clean": [],
+                    "identifies": true
+                  }
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "after": {
+        "format": "1",
+        "seeds": [
+          {
+            "input": {
+              "name": "start_urls",
+              "type": "list",
+              "label": "Start addresses",
+              "required": true,
+              "domains": [
+                "shop.test"
+              ],
+              "default": [
+                "https://shop.test/list"
+              ]
+            },
+            "label": "list"
+          }
+        ],
+        "steps": [
+          {
+            "id": "st_detail_1",
+            "name": "detail",
+            "do": [
+              {
+                "id": "ac_fill_pw",
+                "kind": "fill",
+                "target": {
+                  "target_id": "tg_pw_box",
+                  "fingerprint": {
+                    "kind": "textbox",
+                    "label": "Password",
+                    "text": null
+                  },
+                  "frames": [],
+                  "ladder": [
+                    {
+                      "kind": "css",
+                      "value": "input[type=password]"
+                    }
+                  ]
+                },
+                "value": "%shop_password%",
+                "input": {
+                  "name": "shop_password",
+                  "type": "secret",
+                  "label": "Shop password",
+                  "domains": [
+                    "shop.test"
+                  ]
+                }
+              },
+              {
+                "id": "ac_go_custom",
+                "kind": "go",
+                "url": "%entry_url%",
+                "input": {
+                  "name": "entry_url",
+                  "type": "url",
+                  "label": "Entry address",
+                  "required": false,
+                  "domains": [
+                    "shop.test"
+                  ],
+                  "default": "https://shop.test/p/1"
+                }
+              }
+            ],
+            "extract": [
+              {
+                "dataset": "products",
+                "fields": {
+                  "price": {
+                    "id": "fd_price_1",
+                    "target_id": "tg_price_1",
+                    "frames": [],
+                    "ladder": [
+                      {
+                        "kind": "css",
+                        "value": ".price"
+                      }
+                    ],
+                    "read": {
+                      "kind": "text"
+                    },
+                    "type": "number",
+                    "required": true,
+                    "clean": [
+                      {
+                        "kind": "keep match",
+                        "pattern": "\\d+(?:[.,]\\d+)?"
+                      },
+                      {
+                        "kind": "number",
+                        "decimal": "."
+                      }
+                    ],
+                    "identifies": false,
+                    "fingerprint": {
+                      "kind": "span",
+                      "label": null,
+                      "text": "€12.50"
+                    }
+                  },
+                  "page_url": {
+                    "id": "fd_url_1",
+                    "context": "url",
+                    "type": "url",
+                    "required": true,
+                    "clean": [],
+                    "identifies": true
+                  },
+                  "title": {
+                    "id": "fd_title_1",
+                    "target_id": "tg_title_1",
+                    "frames": [],
+                    "ladder": [
+                      {
+                        "kind": "css",
+                        "value": "h1"
+                      }
+                    ],
+                    "read": {
+                      "kind": "text"
+                    },
+                    "type": "text",
+                    "required": true,
+                    "clean": [],
+                    "identifies": false,
+                    "fingerprint": {
+                      "kind": "heading",
+                      "label": "Kettle",
+                      "text": "Kettle"
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "id": "st_list_1",
+            "name": "list",
+            "follow": [
+              {
+                "links": "a.product",
+                "label": "detail",
+                "include": [
+                  "^/p/[0-9]+$"
+                ],
+                "exclude": [
+                  "^/p/0$"
+                ]
+              }
+            ],
+            "paginate": {
+              "by": "next link",
+              "links": "a[rel=next]",
+              "cap": 50
+            }
+          }
+        ]
+      },
+      "expected": {
+        "valid": true,
+        "preservedStepIds": [
+          "st_list_1",
+          "st_detail_1"
+        ],
+        "preservedFieldIds": [
+          "fd_title_1",
+          "fd_price_1",
+          "fd_url_1"
+        ],
+        "preservedTargetIds": [
+          "tg_pw_box",
+          "tg_title_1",
+          "tg_price_1"
+        ],
+        "driftTargetId": "tg_price_1",
+        "driftStepId": "st_detail_1",
+        "driftFieldNameAfter": "price"
+      }
+    },
+    {
+      "name": "name-reuse-replacement-mints-fresh-ids",
+      "description": "Replacing a field while reusing the same name mints fresh field_id and target_id while untouched targets keep theirs",
+      "before": {
+        "format": "1",
+        "seeds": [
+          {
+            "input": {
+              "name": "start_urls",
+              "type": "list",
+              "label": "Start addresses",
+              "required": true,
+              "domains": [
+                "shop.test"
+              ],
+              "default": [
+                "https://shop.test/list"
+              ]
+            },
+            "label": "list"
+          }
+        ],
+        "steps": [
+          {
+            "id": "st_list_1",
+            "name": "list",
+            "follow": [
+              {
+                "links": "a.product",
+                "label": "detail",
+                "include": [
+                  "^/p/[0-9]+$"
+                ],
+                "exclude": [
+                  "^/p/0$"
+                ]
+              }
+            ],
+            "paginate": {
+              "by": "next link",
+              "links": "a[rel=next]",
+              "cap": 50
+            }
+          },
+          {
+            "id": "st_detail_1",
+            "name": "detail",
+            "do": [
+              {
+                "id": "ac_go_custom",
+                "kind": "go",
+                "url": "%entry_url%",
+                "input": {
+                  "name": "entry_url",
+                  "type": "url",
+                  "label": "Entry address",
+                  "required": false,
+                  "domains": [
+                    "shop.test"
+                  ],
+                  "default": "https://shop.test/p/1"
+                }
+              },
+              {
+                "id": "ac_fill_pw",
+                "kind": "fill",
+                "target": {
+                  "target_id": "tg_pw_box",
+                  "fingerprint": {
+                    "kind": "textbox",
+                    "label": "Password",
+                    "text": null
+                  },
+                  "frames": [],
+                  "ladder": [
+                    {
+                      "kind": "css",
+                      "value": "input[type=password]"
+                    }
+                  ]
+                },
+                "value": "%shop_password%",
+                "input": {
+                  "name": "shop_password",
+                  "type": "secret",
+                  "label": "Shop password",
+                  "domains": [
+                    "shop.test"
+                  ]
+                }
+              }
+            ],
+            "extract": [
+              {
+                "dataset": "products",
+                "fields": {
+                  "title": {
+                    "id": "fd_title_1",
+                    "target_id": "tg_title_1",
+                    "frames": [],
+                    "ladder": [
+                      {
+                        "kind": "css",
+                        "value": "h1"
+                      }
+                    ],
+                    "read": {
+                      "kind": "text"
+                    },
+                    "type": "text",
+                    "required": true,
+                    "clean": [],
+                    "identifies": false,
+                    "fingerprint": {
+                      "kind": "heading",
+                      "label": "Kettle",
+                      "text": "Kettle"
+                    }
+                  },
+                  "price": {
+                    "id": "fd_price_1",
+                    "target_id": "tg_price_1",
+                    "frames": [],
+                    "ladder": [
+                      {
+                        "kind": "css",
+                        "value": ".price"
+                      }
+                    ],
+                    "read": {
+                      "kind": "text"
+                    },
+                    "type": "number",
+                    "required": true,
+                    "clean": [
+                      {
+                        "kind": "keep match",
+                        "pattern": "\\d+(?:[.,]\\d+)?"
+                      },
+                      {
+                        "kind": "number",
+                        "decimal": "."
+                      }
+                    ],
+                    "identifies": false,
+                    "fingerprint": {
+                      "kind": "span",
+                      "label": null,
+                      "text": "€12.50"
+                    }
+                  },
+                  "page_url": {
+                    "id": "fd_url_1",
+                    "context": "url",
+                    "type": "url",
+                    "required": true,
+                    "clean": [],
+                    "identifies": true
+                  }
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "after": {
+        "format": "1",
+        "seeds": [
+          {
+            "input": {
+              "name": "start_urls",
+              "type": "list",
+              "label": "Start addresses",
+              "required": true,
+              "domains": [
+                "shop.test"
+              ],
+              "default": [
+                "https://shop.test/list"
+              ]
+            },
+            "label": "list"
+          }
+        ],
+        "steps": [
+          {
+            "id": "st_list_1",
+            "name": "list",
+            "follow": [
+              {
+                "links": "a.product",
+                "label": "detail",
+                "include": [
+                  "^/p/[0-9]+$"
+                ],
+                "exclude": [
+                  "^/p/0$"
+                ]
+              }
+            ],
+            "paginate": {
+              "by": "next link",
+              "links": "a[rel=next]",
+              "cap": 50
+            }
+          },
+          {
+            "id": "st_detail_1",
+            "name": "detail",
+            "do": [
+              {
+                "id": "ac_go_custom",
+                "kind": "go",
+                "url": "%entry_url%",
+                "input": {
+                  "name": "entry_url",
+                  "type": "url",
+                  "label": "Entry address",
+                  "required": false,
+                  "domains": [
+                    "shop.test"
+                  ],
+                  "default": "https://shop.test/p/1"
+                }
+              },
+              {
+                "id": "ac_fill_pw",
+                "kind": "fill",
+                "target": {
+                  "target_id": "tg_pw_box",
+                  "fingerprint": {
+                    "kind": "textbox",
+                    "label": "Password",
+                    "text": null
+                  },
+                  "frames": [],
+                  "ladder": [
+                    {
+                      "kind": "css",
+                      "value": "input[type=password]"
+                    }
+                  ]
+                },
+                "value": "%shop_password%",
+                "input": {
+                  "name": "shop_password",
+                  "type": "secret",
+                  "label": "Shop password",
+                  "domains": [
+                    "shop.test"
+                  ]
+                }
+              }
+            ],
+            "extract": [
+              {
+                "dataset": "products",
+                "fields": {
+                  "title": {
+                    "id": "fd_title_1",
+                    "target_id": "tg_title_1",
+                    "frames": [],
+                    "ladder": [
+                      {
+                        "kind": "css",
+                        "value": "h1"
+                      }
+                    ],
+                    "read": {
+                      "kind": "text"
+                    },
+                    "type": "text",
+                    "required": true,
+                    "clean": [],
+                    "identifies": false,
+                    "fingerprint": {
+                      "kind": "heading",
+                      "label": "Kettle",
+                      "text": "Kettle"
+                    }
+                  },
+                  "price": {
+                    "id": "fd_price_replaced_2",
+                    "target_id": "tg_price_replaced_2",
+                    "frames": [],
+                    "ladder": [
+                      {
+                        "kind": "css",
+                        "value": ".price"
+                      }
+                    ],
+                    "read": {
+                      "kind": "text"
+                    },
+                    "type": "number",
+                    "required": true,
+                    "clean": [
+                      {
+                        "kind": "keep match",
+                        "pattern": "\\d+(?:[.,]\\d+)?"
+                      },
+                      {
+                        "kind": "number",
+                        "decimal": "."
+                      }
+                    ],
+                    "identifies": false,
+                    "fingerprint": {
+                      "kind": "span",
+                      "label": null,
+                      "text": "€12.50"
+                    }
+                  },
+                  "page_url": {
+                    "id": "fd_url_1",
+                    "context": "url",
+                    "type": "url",
+                    "required": true,
+                    "clean": [],
+                    "identifies": true
+                  }
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "valid": true,
+        "preservedStepIds": [
+          "st_list_1",
+          "st_detail_1"
+        ],
+        "preservedFieldIds": [
+          "fd_title_1",
+          "fd_url_1"
+        ],
+        "preservedTargetIds": [
+          "tg_pw_box",
+          "tg_title_1"
+        ],
+        "replacedFieldIdBefore": "fd_price_1",
+        "replacedFieldIdAfter": "fd_price_replaced_2",
+        "replacedTargetIdBefore": "tg_price_1",
+        "replacedTargetIdAfter": "tg_price_replaced_2",
+        "driftTargetId": "tg_price_replaced_2",
+        "driftStepId": "st_detail_1",
+        "driftFieldNameAfter": "price"
+      }
+    }
+  ],
+  "packages": [
+    {
+      "name": "collie-action-only-2-file",
+      "description": "Action-only Collie step list with 0 inputs omits optional input.schema.json",
+      "files": {
+        "goodfetch-cloud.toml": "name = \"contact-submit\"\nformat = \"1\"\nproduct = \"collie\"\nentry = \"steps.json\"\n\n[access]\nsites = [ \"shop.test\" ]\n",
+        "steps.json": "{\n  \"format\": \"1\",\n  \"steps\": [\n    {\n      \"id\": \"st_submit_1\",\n      \"name\": \"submit_form\",\n      \"do\": [\n        {\n          \"id\": \"ac_go_1\",\n          \"kind\": \"go\",\n          \"url\": \"https://shop.test/contact\"\n        },\n        {\n          \"id\": \"ac_click_1\",\n          \"kind\": \"click\",\n          \"target\": {\n            \"target_id\": \"tg_submit_btn\",\n            \"fingerprint\": {\n              \"kind\": \"button\",\n              \"label\": \"Send\",\n              \"text\": \"Send\"\n            },\n            \"frames\": [],\n            \"ladder\": [\n              {\n                \"kind\": \"css\",\n                \"value\": \"button[type=submit]\"\n              }\n            ]\n          },\n          \"effect\": true\n        }\n      ]\n    }\n  ]\n}\n"
+      },
+      "expected": {
+        "valid": true,
+        "product": "collie",
+        "hasInputSchema": false,
+        "digest": "sha256:8178311e6193a08c7e21f0220c162b481842b5ee1af2461efb9f23b4b0e1cc36"
+      }
+    },
+    {
+      "name": "foxhound-crawl-3-file",
+      "description": "Foxhound crawl step list with typed inputs emits 3-file split covered by #1664 tree digest",
+      "files": {
+        "goodfetch-cloud.toml": "name = \"shop-prices\"\nformat = \"1\"\nproduct = \"foxhound\"\nentry = \"steps.json\"\n\n[settings]\n\"crawl.scope.include\" = [ \"^/p/[0-9]+$\" ]\n\n[access]\nsites = [ \"shop.test\" ]\nsecrets = [ \"shop_password\" ]\ntyped_secrets = [ \"shop_password\" ]\n\n[[datasets]]\nname = \"products\"\nkey = [ \"page_url\" ]\n\n[datasets.schema]\ntype = \"object\"\nrequired = [ \"page_url\" ]\n\n[[field_rules]]\nrule = \"required\"\ndataset = \"products\"\nfield = \"title\"\n",
+        "steps.json": "{\n  \"format\": \"1\",\n  \"steps\": [\n    {\n      \"id\": \"st_list_1\",\n      \"name\": \"list\",\n      \"follow\": [\n        {\n          \"links\": \"a.product\",\n          \"label\": \"detail\",\n          \"include\": [\n            \"^/p/[0-9]+$\"\n          ],\n          \"exclude\": [\n            \"^/p/0$\"\n          ]\n        }\n      ],\n      \"paginate\": {\n        \"by\": \"next link\",\n        \"links\": \"a[rel=next]\",\n        \"cap\": 50\n      }\n    },\n    {\n      \"id\": \"st_detail_1\",\n      \"name\": \"detail\",\n      \"do\": [\n        {\n          \"id\": \"ac_go_custom\",\n          \"kind\": \"go\",\n          \"url\": \"%entry_url%\",\n          \"input\": {\n            \"name\": \"entry_url\",\n            \"type\": \"url\",\n            \"label\": \"Entry address\",\n            \"required\": false,\n            \"domains\": [\n              \"shop.test\"\n            ],\n            \"default\": \"https://shop.test/p/1\"\n          }\n        },\n        {\n          \"id\": \"ac_fill_pw\",\n          \"kind\": \"fill\",\n          \"target\": {\n            \"target_id\": \"tg_pw_box\",\n            \"fingerprint\": {\n              \"kind\": \"textbox\",\n              \"label\": \"Password\",\n              \"text\": null\n            },\n            \"frames\": [],\n            \"ladder\": [\n              {\n                \"kind\": \"css\",\n                \"value\": \"input[type=password]\"\n              }\n            ]\n          },\n          \"value\": \"%shop_password%\",\n          \"input\": {\n            \"name\": \"shop_password\",\n            \"type\": \"secret\",\n            \"label\": \"Shop password\",\n            \"domains\": [\n              \"shop.test\"\n            ]\n          }\n        }\n      ],\n      \"extract\": [\n        {\n          \"dataset\": \"products\",\n          \"fields\": {\n            \"title\": {\n              \"id\": \"fd_title_1\",\n              \"target_id\": \"tg_title_1\",\n              \"frames\": [],\n              \"ladder\": [\n                {\n                  \"kind\": \"css\",\n                  \"value\": \"h1\"\n                }\n              ],\n              \"read\": {\n                \"kind\": \"text\"\n              },\n              \"type\": \"text\",\n              \"required\": true,\n              \"clean\": [],\n              \"identifies\": false,\n              \"fingerprint\": {\n                \"kind\": \"heading\",\n                \"label\": \"Kettle\",\n                \"text\": \"Kettle\"\n              }\n            },\n            \"price\": {\n              \"id\": \"fd_price_1\",\n              \"target_id\": \"tg_price_1\",\n              \"frames\": [],\n              \"ladder\": [\n                {\n                  \"kind\": \"css\",\n                  \"value\": \".price\"\n                }\n              ],\n              \"read\": {\n                \"kind\": \"text\"\n              },\n              \"type\": \"number\",\n              \"required\": true,\n              \"clean\": [\n                {\n                  \"kind\": \"keep match\",\n                  \"pattern\": \"\\\\d+(?:[.,]\\\\d+)?\"\n                },\n                {\n                  \"kind\": \"number\",\n                  \"decimal\": \".\"\n                }\n              ],\n              \"identifies\": false,\n              \"fingerprint\": {\n                \"kind\": \"span\",\n                \"label\": null,\n                \"text\": \"€12.50\"\n              }\n            },\n            \"page_url\": {\n              \"id\": \"fd_url_1\",\n              \"context\": \"url\",\n              \"type\": \"url\",\n              \"required\": true,\n              \"clean\": [],\n              \"identifies\": true\n            }\n          }\n        }\n      ]\n    }\n  ],\n  \"seeds\": [\n    {\n      \"input\": {\n        \"name\": \"start_urls\",\n        \"type\": \"list\",\n        \"label\": \"Start addresses\",\n        \"required\": true,\n        \"domains\": [\n          \"shop.test\"\n        ],\n        \"default\": [\n          \"https://shop.test/list\"\n        ]\n      },\n      \"label\": \"list\"\n    }\n  ]\n}\n",
+        "input.schema.json": "{\n  \"$schema\": \"https://json-schema.org/draft/2020-12/schema\",\n  \"type\": \"object\",\n  \"properties\": {\n    \"start_urls\": {\n      \"type\": \"array\",\n      \"items\": {\n        \"type\": \"string\",\n        \"format\": \"uri\",\n        \"pattern\": \"^https?://\",\n        \"maxLength\": 10000\n      },\n      \"maxItems\": 1000,\n      \"x-goodfetch-domains\": [\n        \"shop.test\"\n      ],\n      \"title\": \"Start addresses\",\n      \"default\": [\n        \"https://shop.test/list\"\n      ]\n    },\n    \"entry_url\": {\n      \"type\": \"string\",\n      \"format\": \"uri\",\n      \"pattern\": \"^https?://\",\n      \"x-goodfetch-domains\": [\n        \"shop.test\"\n      ],\n      \"title\": \"Entry address\",\n      \"default\": \"https://shop.test/p/1\"\n    },\n    \"shop_password\": {\n      \"type\": \"string\",\n      \"writeOnly\": true,\n      \"x-goodfetch-type\": \"secret\",\n      \"x-goodfetch-domains\": [\n        \"shop.test\"\n      ],\n      \"title\": \"Shop password\"\n    }\n  },\n  \"required\": [\n    \"start_urls\"\n  ],\n  \"additionalProperties\": false\n}\n"
+      },
+      "expected": {
+        "valid": true,
+        "product": "foxhound",
+        "hasInputSchema": true,
+        "digest": "sha256:85d9b94f01aa4b2e56715992e883e5038e6872ed7829ba36f9b99227952dbb03"
+      }
+    }
+  ],
+  "crawl_imports": [
+    {
+      "name": "legacy-1514-crawl-to-step-list",
+      "description": "One-way import from #1514 goodfetch-recipe.toml + crawl.json (labels, string fields, cap: null) into canonical 3-file step-list package",
+      "inputFiles": {
+        "goodfetch-recipe.toml": "version = \"0.1\"\nname = \"legacy-shop\"\nproduct = \"foxhound\"\n\n[entry]\ncrawl = \"crawl.json\"\n",
+        "crawl.json": "{\n  \"seeds\": [\n    {\n      \"url\": \"https://shop.test/\",\n      \"label\": \"list\"\n    }\n  ],\n  \"labels\": [\n    {\n      \"name\": \"list\",\n      \"follow\": [\n        {\n          \"links\": \"a.product\",\n          \"label\": \"product\"\n        }\n      ],\n      \"paginate\": {\n        \"by\": \"next link\",\n        \"links\": \"a[rel=next]\",\n        \"cap\": null\n      }\n    },\n    {\n      \"name\": \"product\",\n      \"extract\": [\n        {\n          \"dataset\": \"products\",\n          \"fields\": {\n            \"title\": \"h1\",\n            \"price\": \".price\"\n          }\n        }\n      ]\n    }\n  ],\n  \"datasets\": [\n    {\n      \"name\": \"products\",\n      \"schema\": {\n        \"type\": \"object\"\n      }\n    }\n  ]\n}\n"
+      },
+      "expected": {
+        "valid": true,
+        "product": "foxhound",
+        "stepNames": [
+          "list",
+          "product"
+        ],
+        "listPaginateCap": 50
+      }
+    }
+  ]
+}
