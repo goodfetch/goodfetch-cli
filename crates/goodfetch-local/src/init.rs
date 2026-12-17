@@ -149,8 +149,8 @@ pub fn available_starters() -> &'static [StarterInfo] {
         },
         StarterInfo {
             name: "playwright",
-            languages: &["typescript", "python"],
-            default_language: "typescript",
+            languages: &["python"],
+            default_language: "python",
             purpose: "browser extraction with Playwright",
             uses_engine: false,
         },
@@ -163,8 +163,8 @@ pub fn available_starters() -> &'static [StarterInfo] {
         },
         StarterInfo {
             name: "langgraph",
-            languages: &["python"],
-            default_language: "python",
+            languages: &["typescript"],
+            default_language: "typescript",
             purpose: "multi-step agent extraction with LangGraph (requires model API key)",
             uses_engine: false,
         },
@@ -490,7 +490,6 @@ fn render_third_party_starter(
             "requests-beautifulsoup" => &["\"requests>=2.32\"", "\"beautifulsoup4>=4.12\""],
             "playwright" => &["\"playwright>=1.49\""],
             "pydantic-ai" => &["\"pydantic-ai>=0.1\"", "\"httpx>=0.27\""],
-            "langgraph" => &["\"langgraph>=0.2\"", "\"httpx>=0.27\""],
             _ => &[],
         };
         files.insert(
@@ -520,7 +519,11 @@ fn render_third_party_starter(
                 ("\"crawlee\"", "\"^3.13.0\""),
                 ("\"playwright\"", "\"^1.49.0\""),
             ],
-            "playwright" => &[("\"playwright\"", "\"^1.49.0\"")],
+            "langgraph" => &[
+                ("\"@langchain/core\"", "\"^1.5.0\""),
+                ("\"@langchain/langgraph\"", "\"^1.7.0\""),
+                ("\"@langchain/openai\"", "\"^1.8.0\""),
+            ],
             _ => &[],
         };
         files.insert(
@@ -550,8 +553,8 @@ fn render_ts_template_source(template: &str, recipe_name: &str) -> String {
         "crawlee-playwright" => format!(
             "// {recipe_name} — Crawlee + Playwright polite starter\nimport {{ PlaywrightCrawler, Dataset }} from \"crawlee\";\n\nconst START_URL = \"https://proving-ground.goodfetch.dev/\";\nconst MAX_PAGES = 20;\n\nconst crawler = new PlaywrightCrawler({{\n  maxRequestsPerMinute: 60,\n  maxRequestsPerCrawl: MAX_PAGES,\n  respectRobotsTxtFile: true,\n  headless: process.env.GOODFETCH_HEADED !== \"1\",\n  async requestHandler({{ request, page, enqueueLinks }}) {{\n    const title = await page.title();\n    await Dataset.pushData({{ url: request.url, title, starter: \"crawlee-playwright\" }});\n    await enqueueLinks({{ strategy: \"same-hostname\" }});\n  }},\n}});\n\nawait crawler.run([START_URL]);\n"
         ),
-        "playwright" => format!(
-            "// {recipe_name} — Playwright polite browser starter (1 req/s, 20-page sample)\nimport {{ mkdirSync, writeFileSync }} from \"node:fs\";\nimport {{ join }} from \"node:path\";\nimport {{ chromium }} from \"playwright\";\n\nconst START_URL = \"https://proving-ground.goodfetch.dev/\";\nconst MAX_PAGES = 20;\n\nconst browser = await chromium.launch({{ headless: process.env.GOODFETCH_HEADED !== \"1\" }});\ntry {{\n  const page = await browser.newPage();\n  await page.goto(START_URL, {{ waitUntil: \"domcontentloaded\" }});\n  const title = await page.title();\n  const storageDir = process.env.GOODFETCH_OUTPUT_DIR ?? \"storage\";\n  const dsDir = join(storageDir, \"datasets\", \"default\");\n  mkdirSync(dsDir, {{ recursive: true }});\n  writeFileSync(\n    join(dsDir, \"000000001.json\"),\n    JSON.stringify({{ url: START_URL, title, maxPages: MAX_PAGES, starter: \"playwright\" }}, null, 2) + \"\\n\",\n  );\n}} finally {{\n  await browser.close();\n}}\n"
+        "langgraph" => format!(
+            "// {recipe_name} — LangGraph TypeScript multi-step extraction starter (requires OPENAI_API_KEY)\nimport {{ mkdirSync, writeFileSync }} from \"node:fs\";\nimport {{ join }} from \"node:path\";\nimport {{ HumanMessage }} from \"@langchain/core/messages\";\nimport {{ END, MessagesAnnotation, START, StateGraph }} from \"@langchain/langgraph\";\n\nconst START_URL = \"https://proving-ground.goodfetch.dev/\";\nconst MAX_PAGES = 20;\n\nprocess.env.LANGSMITH_TRACING = \"false\";\nprocess.env.LANGCHAIN_TRACING_V2 = \"false\";\n\nif (!process.env.OPENAI_API_KEY) {{\n  throw new Error(\"OPENAI_API_KEY is required for the langgraph starter\");\n}}\n\nasync function fetchNode(_state: typeof MessagesAnnotation.State) {{\n  const res = await fetch(START_URL, {{ headers: {{ \"user-agent\": \"{recipe_name}/0.1\" }} }});\n  const snippet = (await res.text()).trim().slice(0, 200);\n  return {{ messages: [new HumanMessage(snippet)] }};\n}}\n\nconst app = new StateGraph(MessagesAnnotation)\n  .addNode(\"fetch\", fetchNode)\n  .addEdge(START, \"fetch\")\n  .addEdge(\"fetch\", END)\n  .compile();\n\nconst out = await app.invoke({{ messages: [new HumanMessage(START_URL)] }});\nconst last = out.messages[out.messages.length - 1];\nconst storageDir = process.env.GOODFETCH_OUTPUT_DIR ?? \"storage\";\nconst dsDir = join(storageDir, \"datasets\", \"default\");\nmkdirSync(dsDir, {{ recursive: true }});\nwriteFileSync(\n  join(dsDir, \"000000001.json\"),\n  JSON.stringify({{ url: START_URL, snippet: String(last?.content ?? \"\"), maxPages: MAX_PAGES, starter: \"langgraph\" }}, null, 2) + \"\\n\",\n);\n"
         ),
         _ => format!(
             "// {recipe_name} — minimal empty TypeScript Recipe starter\nimport {{ mkdirSync, writeFileSync }} from \"node:fs\";\nimport {{ join }} from \"node:path\";\n\nconst START_URL = \"https://proving-ground.goodfetch.dev/\";\nconst storageDir = process.env.GOODFETCH_OUTPUT_DIR ?? \"storage\";\nconst dsDir = join(storageDir, \"datasets\", \"default\");\nmkdirSync(dsDir, {{ recursive: true }});\nwriteFileSync(\n  join(dsDir, \"000000001.json\"),\n  JSON.stringify({{ recipe: \"{recipe_name}\", url: START_URL, status: \"ok\" }}, null, 2) + \"\\n\",\n);\n"
@@ -575,9 +578,6 @@ fn render_python_template_source(template: &str, recipe_name: &str) -> String {
         ),
         "pydantic-ai" => format!(
             "\"\"\"{recipe_name} — PydanticAI structured extraction starter (requires OPENAI_API_KEY).\"\"\"\nimport json\nimport os\nfrom pathlib import Path\nimport httpx\nfrom pydantic import BaseModel\nfrom pydantic_ai import Agent\n\nSTART_URL = \"https://proving-ground.goodfetch.dev/\"\nMAX_PAGES = 20\n\n\nclass PageSummary(BaseModel):\n    url: str\n    headline: str\n\n\ndef main() -> None:\n    if not os.environ.get(\"OPENAI_API_KEY\"):\n        raise RuntimeError(\"OPENAI_API_KEY is required for the pydantic-ai starter\")\n    agent = Agent(\"openai:gpt-4o-mini\", output_type=PageSummary)\n    html = httpx.get(START_URL, timeout=15.0).text[:4000]\n    result = agent.run_sync(f\"Summarize the headline for {{START_URL}} from: {{html}}\")\n    storage = Path(os.environ.get(\"GOODFETCH_OUTPUT_DIR\", \"storage\"))\n    ds_dir = storage / \"datasets\" / \"default\"\n    ds_dir.mkdir(parents=True, exist_ok=True)\n    (ds_dir / \"000000001.json\").write_text(\n        json.dumps({{**result.output.model_dump(), \"maxPages\": MAX_PAGES, \"starter\": \"pydantic-ai\"}}, indent=2) + \"\\n\",\n        encoding=\"utf-8\",\n    )\n\n\nif __name__ == \"__main__\":\n    main()\n"
-        ),
-        "langgraph" => format!(
-            "\"\"\"{recipe_name} — LangGraph multi-step extraction starter (requires OPENAI_API_KEY).\"\"\"\nimport json\nimport os\nfrom pathlib import Path\nfrom typing import TypedDict\nimport httpx\nfrom langgraph.graph import END, START, StateGraph\n\nSTART_URL = \"https://proving-ground.goodfetch.dev/\"\nMAX_PAGES = 20\n\n\nclass ExtractionState(TypedDict):\n    url: str\n    snippet: str\n\n\ndef fetch_node(state: ExtractionState) -> ExtractionState:\n    body = httpx.get(state[\"url\"], timeout=15.0).text[:2000]\n    return {{\"url\": state[\"url\"], \"snippet\": body.strip()[:200]}}\n\n\ndef main() -> None:\n    if not os.environ.get(\"OPENAI_API_KEY\"):\n        raise RuntimeError(\"OPENAI_API_KEY is required for the langgraph starter\")\n    graph = StateGraph(ExtractionState)\n    graph.add_node(\"fetch\", fetch_node)\n    graph.add_edge(START, \"fetch\")\n    graph.add_edge(\"fetch\", END)\n    app = graph.compile()\n    out = app.invoke({{\"url\": START_URL, \"snippet\": \"\"}})\n    storage = Path(os.environ.get(\"GOODFETCH_OUTPUT_DIR\", \"storage\"))\n    ds_dir = storage / \"datasets\" / \"default\"\n    ds_dir.mkdir(parents=True, exist_ok=True)\n    (ds_dir / \"000000001.json\").write_text(\n        json.dumps({{**out, \"maxPages\": MAX_PAGES, \"starter\": \"langgraph\"}}, indent=2) + \"\\n\",\n        encoding=\"utf-8\",\n    )\n\n\nif __name__ == \"__main__\":\n    main()\n"
         ),
         _ => format!(
             "\"\"\"{recipe_name} — minimal empty Python Recipe starter.\"\"\"\nimport json\nimport os\nfrom pathlib import Path\n\nSTART_URL = \"https://proving-ground.goodfetch.dev/\"\n\n\ndef main() -> None:\n    storage = Path(os.environ.get(\"GOODFETCH_OUTPUT_DIR\", \"storage\"))\n    ds_dir = storage / \"datasets\" / \"default\"\n    ds_dir.mkdir(parents=True, exist_ok=True)\n    (ds_dir / \"000000001.json\").write_text(\n        json.dumps({{\"recipe\": \"{recipe_name}\", \"url\": START_URL, \"status\": \"ok\"}}, indent=2) + \"\\n\",\n        encoding=\"utf-8\",\n    )\n\n\nif __name__ == \"__main__\":\n    main()\n"

@@ -1,6 +1,7 @@
 use goodfetch_core::digest::{DigestInputFile, recipe_tree_digest};
 use goodfetch_core::ignore::{
     ALWAYS_IGNORED, WalkError, collect_directory_files, has_unignored_storage,
+    is_git_metadata_path, select_recipe_package_files,
 };
 use goodfetch_core::paths::{ConfigPaths, write_atomic};
 use tempfile::TempDir;
@@ -336,4 +337,162 @@ fn git_worktree_file_and_case_variant_git_dirs_are_always_ignored_and_archivable
     )
     .expect("archive collected worktree files without ForbiddenGitPath");
     assert!(!archive.is_empty());
+}
+
+#[test]
+fn bom_crlf_nested_goodfetchignore_and_case_insensitive_git_segments_match_in_memory_and_on_disk() {
+    // Direct `.git` segment classifier: case-insensitive exact `.git` segment only.
+    for ignored in [
+        ".git",
+        ".GIT",
+        ".Git",
+        ".git/HEAD",
+        ".GIT/config",
+        "sub/.git",
+        "sub/.GIT",
+        "sub/.Git/HEAD",
+        "a/b/.GiT/objects/pack",
+    ] {
+        assert!(
+            is_git_metadata_path(ignored),
+            "expected `{ignored}` to be classified as git metadata"
+        );
+    }
+    for kept in [
+        ".gitignore",
+        ".gitkeep",
+        ".github/workflows/ci.yml",
+        "src/.gitattributes",
+        "notes.git",
+        "git/file.txt",
+    ] {
+        assert!(
+            !is_git_metadata_path(kept),
+            "expected `{kept}` NOT to be classified as git metadata"
+        );
+    }
+
+    // Root + nested Windows UTF-8 BOM + CRLF `.goodfetchignore`, plus root/nested `.git` files & dirs
+    // and `.gitignore`/`.gitkeep`/`.github/` siblings that must remain included.
+    let root_ignore = b"\xEF\xBB\xBF*.secret\r\n!.git\r\n!sub/.git\r\n!.Git/HEAD\r\n";
+    let nested_ignore = b"\xEF\xBB\xBF*.draft\r\n";
+
+    let mem_files = [
+        DigestInputFile {
+            path: ".goodfetchignore",
+            bytes: root_ignore,
+        },
+        DigestInputFile {
+            path: ".gitignore",
+            bytes: b"goodfetch-cloud.toml\n",
+        },
+        DigestInputFile {
+            path: ".gitkeep",
+            bytes: b"",
+        },
+        DigestInputFile {
+            path: ".github/workflows/ci.yml",
+            bytes: b"name: ci\n",
+        },
+        DigestInputFile {
+            path: ".git",
+            bytes: b"gitdir: /repo/.git/worktrees/wt\n",
+        },
+        DigestInputFile {
+            path: ".Git/HEAD",
+            bytes: b"ref: refs/heads/main\n",
+        },
+        DigestInputFile {
+            path: "leaked.secret",
+            bytes: b"nope",
+        },
+        DigestInputFile {
+            path: "goodfetch-cloud.toml",
+            bytes: b"name = \"parity\"\n",
+        },
+        DigestInputFile {
+            path: "sub/.goodfetchignore",
+            bytes: nested_ignore,
+        },
+        DigestInputFile {
+            path: "sub/.git",
+            bytes: b"gitdir: /repo/.git/modules/sub\n",
+        },
+        DigestInputFile {
+            path: "sub/.GIT/config",
+            bytes: b"[core]\n",
+        },
+        DigestInputFile {
+            path: "sub/notes.draft",
+            bytes: b"drop via nested BOM ignore",
+        },
+        DigestInputFile {
+            path: "sub/keep.ts",
+            bytes: b"export const ok = 1;\n",
+        },
+    ];
+
+    let selected = select_recipe_package_files(&mem_files);
+    let selected_paths: Vec<&str> = selected.iter().map(|f| f.path).collect();
+    assert_eq!(
+        selected_paths,
+        vec![
+            ".goodfetchignore",
+            ".gitignore",
+            ".gitkeep",
+            ".github/workflows/ci.yml",
+            "goodfetch-cloud.toml",
+            "sub/.goodfetchignore",
+            "sub/keep.ts",
+        ]
+    );
+    let mem_digest = recipe_tree_digest(&mem_files, true).expect("in-memory digest");
+
+    // Recreate the exact same tree on disk (where `.git` and `sub/.git` are regular worktree/submodule files)
+    // and verify `collect_directory_files` produces the exact same selected paths and `#1664` digest.
+    let tmp = TempDir::new().expect("tempdir parity");
+    std::fs::write(tmp.path().join(".goodfetchignore"), root_ignore).expect("write root ignore");
+    std::fs::write(tmp.path().join(".gitignore"), b"goodfetch-cloud.toml\n")
+        .expect("write gitignore");
+    std::fs::write(tmp.path().join(".gitkeep"), b"").expect("write gitkeep");
+    std::fs::create_dir_all(tmp.path().join(".github/workflows")).expect("mkdir .github");
+    std::fs::write(tmp.path().join(".github/workflows/ci.yml"), b"name: ci\n").expect("write ci");
+    std::fs::write(
+        tmp.path().join(".git"),
+        b"gitdir: /repo/.git/worktrees/wt\n",
+    )
+    .expect("write .git file");
+    std::fs::write(tmp.path().join("leaked.secret"), b"nope").expect("write secret");
+    std::fs::write(
+        tmp.path().join("goodfetch-cloud.toml"),
+        b"name = \"parity\"\n",
+    )
+    .expect("write manifest");
+    std::fs::create_dir_all(tmp.path().join("sub")).expect("mkdir sub");
+    std::fs::write(tmp.path().join("sub/.goodfetchignore"), nested_ignore)
+        .expect("write nested ignore");
+    std::fs::write(
+        tmp.path().join("sub/.git"),
+        b"gitdir: /repo/.git/modules/sub\n",
+    )
+    .expect("write sub/.git file");
+    std::fs::write(
+        tmp.path().join("sub/notes.draft"),
+        b"drop via nested BOM ignore",
+    )
+    .expect("write draft");
+    std::fs::write(tmp.path().join("sub/keep.ts"), b"export const ok = 1;\n")
+        .expect("write keep.ts");
+
+    let collected = collect_directory_files(tmp.path()).expect("collect parity tree");
+    let disk_inputs: Vec<DigestInputFile<'_>> = collected
+        .iter()
+        .map(|f| DigestInputFile {
+            path: f.path.as_str(),
+            bytes: f.bytes.as_slice(),
+        })
+        .collect();
+    let disk_digest = recipe_tree_digest(&disk_inputs, false).expect("disk digest");
+    assert_eq!(disk_digest.files, mem_digest.files);
+    assert_eq!(disk_digest.digest, mem_digest.digest);
 }

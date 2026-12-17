@@ -3,8 +3,8 @@ use std::path::PathBuf;
 
 use goodfetch_local::container::{
     ContainerEngine, ContainerError, ContainerRunSpec, STANDARD_DOCKERFILE_WORKDIR,
-    build_container_run_args, estimate_cloud_cost, prepare_container_build,
-    rewrite_loopback_url_for_container,
+    build_container_run_args, estimate_cloud_cost, format_cost_estimate_line,
+    prepare_container_build, rewrite_loopback_url_for_container,
 };
 use goodfetch_local::secrets::{
     GOODFETCH_CLOUD_TOKEN_ENV, build_child_env, is_stripped_env_key, sanitize_host_env,
@@ -246,10 +246,49 @@ fn standard_dockerfile_fallback_generates_recipe_workdir_and_fails_only_when_no_
 }
 
 #[test]
-fn cloud_cost_estimate_scales_with_memory_and_duration() {
-    let estimate = estimate_cloud_cost(2048, 1_800_000); // 2 GiB for 30 minutes = 1.0 CU-hour
-    assert_eq!(estimate.memory_mib, 2048);
-    assert_eq!(estimate.duration_ms, 1_800_000);
-    assert!((estimate.compute_units - 1.0).abs() < 1e-6);
-    assert!(estimate.estimated_usd > 0.0);
+fn cloud_cost_estimate_uses_binary_gib_hours_of_machine_time_in_eur() {
+    // 2048 MiB (2 GiB) for 30 minutes = 1.0 binary GiB-hour -> €0.024 provisional EU rate.
+    let one_gib_h = estimate_cloud_cost(2048, 1_800_000);
+    assert_eq!(one_gib_h.memory_mib, 2048);
+    assert_eq!(one_gib_h.duration_ms, 1_800_000);
+    assert!((one_gib_h.gib_hours - 1.0).abs() < 1e-9);
+    assert!((one_gib_h.estimated_eur - 0.024).abs() < 1e-9);
+    assert!(one_gib_h.note.contains("Machine time"));
+    assert!(one_gib_h.note.contains("GiB-hour"));
+    assert!(one_gib_h.note.contains("€0.024"));
+
+    // 256 MiB for 1 hour = 0.25 GiB-h -> €0.006; 8192 MiB for 1 hour = 8.0 GiB-h -> €0.192.
+    let small = estimate_cloud_cost(256, 3_600_000);
+    assert!((small.gib_hours - 0.25).abs() < 1e-9);
+    assert!((small.estimated_eur - 0.006).abs() < 1e-9);
+
+    let large = estimate_cloud_cost(8192, 3_600_000);
+    assert!((large.gib_hours - 8.0).abs() < 1e-9);
+    assert!((large.estimated_eur - 0.192).abs() < 1e-9);
+
+    // JSON output exposes `gib_hours` + `estimated_eur` and never legacy CU / USD fields.
+    let json_val = serde_json::to_value(&one_gib_h).expect("serialize estimate");
+    let obj = json_val.as_object().expect("estimate object");
+    assert!(obj.contains_key("gib_hours"));
+    assert!(obj.contains_key("estimated_eur"));
+    assert!(!obj.contains_key("compute_units"));
+    assert!(!obj.contains_key("estimated_usd"));
+
+    // Human-readable output line reports Machine time in GiB-h and EUR, never CU or USD.
+    let line = format_cost_estimate_line(&one_gib_h);
+    assert!(line.contains("Machine time"), "got: {line}");
+    assert!(line.contains("1.000000 GiB-h"), "got: {line}");
+    assert!(line.contains("€0.0240 EUR"), "got: {line}");
+    assert!(
+        !line.contains("CU") && !line.contains("USD") && !line.contains('$'),
+        "human cost line must never use CU or USD: {line}"
+    );
+    assert!(
+        !one_gib_h.note.to_ascii_lowercase().contains("compute unit")
+            && !one_gib_h.note.contains("CU")
+            && !one_gib_h.note.contains("USD")
+            && !one_gib_h.note.contains('$'),
+        "note must never use CU or USD: {}",
+        one_gib_h.note
+    );
 }

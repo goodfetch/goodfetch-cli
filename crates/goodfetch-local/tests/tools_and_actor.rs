@@ -60,6 +60,44 @@ fn init_catalog_orders_all_12_starters_defaults_to_browser_scaffolds_distinct_fi
         .expect("empty starter");
     assert_eq!(empty_meta.languages, &["typescript", "python"]);
 
+    // `langgraph` is TypeScript-only and `playwright` is Python-only (matching the Starters catalogue).
+    let langgraph_meta = starters
+        .iter()
+        .find(|s| s.name == "langgraph")
+        .expect("langgraph starter");
+    assert_eq!(langgraph_meta.languages, &["typescript"]);
+    assert_eq!(langgraph_meta.default_language, "typescript");
+
+    let playwright_meta = starters
+        .iter()
+        .find(|s| s.name == "playwright")
+        .expect("playwright starter");
+    assert_eq!(playwright_meta.languages, &["python"]);
+    assert_eq!(playwright_meta.default_language, "python");
+
+    let bad_lang_tmp = TempDir::new().expect("tempdir bad lang");
+    let err_lg_py = execute_init(&InitArgs {
+        dir: Some(bad_lang_tmp.path().join("lg-py")),
+        template: "langgraph".to_owned(),
+        language: Some("python".to_owned()),
+        name: None,
+        list: false,
+    })
+    .expect_err("langgraph must refuse python");
+    assert_eq!(err_lg_py.error_code(), "unsupported_language");
+    assert_eq!(err_lg_py.exit_code(), ExitCode::InvalidInput);
+
+    let err_pw_ts = execute_init(&InitArgs {
+        dir: Some(bad_lang_tmp.path().join("pw-ts")),
+        template: "playwright".to_owned(),
+        language: Some("typescript".to_owned()),
+        name: None,
+        list: false,
+    })
+    .expect_err("playwright must refuse typescript");
+    assert_eq!(err_pw_ts.error_code(), "unsupported_language");
+    assert_eq!(err_pw_ts.exit_code(), ExitCode::InvalidInput);
+
     let tmp = TempDir::new().expect("tempdir");
     let mut ts_sources = HashSet::new();
     let mut py_sources = HashSet::new();
@@ -120,6 +158,18 @@ fn init_catalog_orders_all_12_starters_defaults_to_browser_scaffolds_distinct_fi
                         let src = std::fs::read_to_string(dir.join("src/main.ts"))
                             .expect("read main.ts")
                             .replace(&slug, "NAME");
+                        if starter.name == "langgraph" {
+                            let pkg = std::fs::read_to_string(dir.join("package.json"))
+                                .expect("read langgraph package.json");
+                            assert!(
+                                pkg.contains("@langchain/langgraph"),
+                                "langgraph package.json must depend on @langchain/langgraph: {pkg}"
+                            );
+                            assert!(
+                                src.contains("@langchain/langgraph"),
+                                "langgraph src/main.ts must import @langchain/langgraph: {src}"
+                            );
+                        }
                         assert!(
                             ts_sources.insert(src),
                             "third-party TS starter `{}` must have distinct code",

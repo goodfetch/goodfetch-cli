@@ -71,6 +71,8 @@ Credentials, local Secrets (up to 64 KiB each, readable offline), and pairing ma
 - `crates/goodfetch-vault`: AES-256-GCM encrypted multi-namespace vault + OS keychain / `age` / explicit file backends.
 - `crates/goodfetch-telemetry`: Region-aware EU telemetry consent, allow-list payload, and non-blocking collector client.
 - `crates/goodfetch-cloud-client`: Goodfetch Cloud authentication, secrets, registry, and API commands.
+- `crates/goodfetch-step-format`: Canonical AST, validation, caps, RE2 checks, access/inputs derivation, JSON Schema, and conformance vectors for step-list Recipes (`steps.json`, `format = "1"`).
+- `crates/goodfetch-step-runner`: Strict native-ops step-list executor for step-list Recipes over `goodfetch-protocol`.
 - `crates/goodfetch-local`: Local Recipe runner, validation, scaffolding, and diagnostics.
 - `crates/goodfetch-cli`: `goodfetch` binary entry point and `upgrade` command.
 
