@@ -73,7 +73,7 @@ pub struct LoginArgs {
     #[arg(long)]
     pub dashboard_url: Option<String>,
 
-    /// Override the Goodfetch Cloud gateway URL saved on the profile (defaults to `GOODFETCH_URL` or `https://eu.api.goodfetch.dev`).
+    /// Override the Goodfetch Cloud gateway URL saved on the profile (defaults to `GOODFETCH_CLOUD_URL` or `https://eu.api.goodfetch.dev`).
     #[arg(long = "url", alias = "gateway-url")]
     pub gateway_url: Option<String>,
 

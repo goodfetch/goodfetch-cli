@@ -746,6 +746,19 @@ async fn versions_and_api_send_bearer_and_traceparent_and_redact_tokens_on_error
     )
     .await;
     assert_eq!(api_ext.exit_code, ExitCode::InvalidInput);
+    let ext_combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&ext_out),
+        String::from_utf8_lossy(&ext_err)
+    );
+    assert!(
+        ext_combined.contains("GOODFETCH_CLOUD_URL"),
+        "expected GOODFETCH_CLOUD_URL guidance on full-URL refusal: {ext_combined}"
+    );
+    assert!(
+        !ext_combined.contains("`GOODFETCH_URL`"),
+        "must not point users to local engine GOODFETCH_URL for Cloud API: {ext_combined}"
+    );
 
     server.await.expect("server done");
 }

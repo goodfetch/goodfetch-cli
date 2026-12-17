@@ -405,7 +405,7 @@ fn normalize_api_path(raw: &str) -> Result<String, CloudClientError> {
     {
         return Err(CloudClientError::invalid_input(
             "external_url_refused",
-            "pass a relative API path (for example `/v1/recipes/my-recipe/versions`), not a full URL; use `--url` or `GOODFETCH_URL` to target a different gateway",
+            "pass a relative API path (for example `/v1/recipes/my-recipe/versions`), not a full URL; use `--url` or `GOODFETCH_CLOUD_URL` to target a different gateway",
         ));
     }
     if trimmed.starts_with('/') {

@@ -485,6 +485,8 @@ struct GatewayErrorEnvelope {
     #[serde(default)]
     reason: Option<String>,
     #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
     paths: Option<Vec<String>>,
     #[serde(default)]
     expected: Option<String>,
@@ -512,6 +514,9 @@ pub fn parse_gateway_http_error(
         if let Some(reason) = env.reason {
             msg.push_str(&format!(" (reason: {reason})"));
         }
+        if let Some(path) = env.path.filter(|s| !s.is_empty()) {
+            msg.push_str(&format!(" [path: {path}]"));
+        }
         if let Some(paths) = env.paths
             && !paths.is_empty()
         {
@@ -529,11 +534,14 @@ pub fn parse_gateway_http_error(
             let formatted: Vec<String> = issues
                 .into_iter()
                 .map(|issue| {
-                    let loc = issue
-                        .file
-                        .or(issue.path)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| "package".to_owned());
+                    let file = issue.file.as_deref().filter(|s| !s.is_empty());
+                    let path = issue.path.as_deref().filter(|s| !s.is_empty());
+                    let loc = match (file, path) {
+                        (Some(f), Some(p)) => format!("{f}:{p}"),
+                        (Some(f), None) => f.to_owned(),
+                        (None, Some(p)) => p.to_owned(),
+                        (None, None) => "package".to_owned(),
+                    };
                     format!("{loc}: {}", issue.message)
                 })
                 .collect();
@@ -545,14 +553,22 @@ pub fn parse_gateway_http_error(
 
         let code = match env.error.as_str() {
             "unauthorized" | "token_refused" => "unauthorized",
+            "pass_refused" => "pass_refused",
+            "pass_expired" => "pass_expired",
             "forbidden" => "forbidden",
+            "access_removed" => "access_removed",
+            "access_state_uncertain" => "access_state_uncertain",
+            "invalid_request" => "invalid_request",
             "version_not_found" => "version_not_found",
-            "parent_conflict" => "parent_conflict",
             "archive_too_large" => "archive_too_large",
             "ignored_files_refused" => "ignored_files_refused",
             "digest_mismatch" => "digest_mismatch",
+            "too_many_files" => "too_many_files",
+            "archive_refused" => "archive_refused",
             "arrival_refused" => "arrival_refused",
             "rate_limited" => "rate_limited",
+            "competing_delete_in_flight" => "competing_delete_in_flight",
+            "internal_error" => "internal_error",
             _ => "gateway_error",
         };
         return CloudClientError::new(code, redact_secrets(&msg, secrets), exit_code);

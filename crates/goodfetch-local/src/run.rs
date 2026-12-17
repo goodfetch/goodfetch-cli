@@ -25,8 +25,8 @@ use crate::cloud_sim::{CloudSimError, CloudSimServer};
 use crate::container::{
     CloudCostEstimate, ContainerEngine, ContainerError, ContainerRunSpec,
     DEFAULT_CONTAINER_MEMORY_MIB, PreparedContainerBuild, build_container_run_args,
-    derive_local_image_tag, estimate_cloud_cost, prepare_container_build,
-    rewrite_loopback_url_for_container, validate_container_limits,
+    derive_local_image_tag, estimate_cloud_cost, format_cost_estimate_line,
+    prepare_container_build, rewrite_loopback_url_for_container, validate_container_limits,
 };
 use crate::field_rules::{DataQualitySummary, QualityCompileError, QualityEvaluator};
 use crate::manifest::{
@@ -602,14 +602,7 @@ pub async fn dispatch_run(args: RunArgs, ctx: &CliContext) -> CommandOutcome {
                         );
                     }
                     if let Some(ref est) = report.cost_estimate {
-                        eprintln!(
-                            "estimated Cloud compute: {:.6} CU (~${:.4} USD at {} MiB for {} ms; {})",
-                            est.compute_units,
-                            est.estimated_usd,
-                            est.memory_mib,
-                            est.duration_ms,
-                            est.note
-                        );
+                        eprintln!("{}", format_cost_estimate_line(est));
                     }
                 }
             }

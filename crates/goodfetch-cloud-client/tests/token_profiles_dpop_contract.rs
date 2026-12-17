@@ -8,15 +8,17 @@ use goodfetch_cloud_client::auth::{
     CiOidcProviderEnv, DeviceAuthorizationResponse, is_safe_browser_url,
 };
 use goodfetch_cloud_client::dpop::{DPOP_MAX_PROOF_BYTES, DpopSigner, normalize_htu};
+use goodfetch_cloud_client::http::parse_gateway_http_error;
 use goodfetch_cloud_client::profiles::{
-    DEFAULT_DASHBOARD_URL, DEFAULT_GATEWAY_URL, ProfileRecord, ProfilesFile, vault_token_key,
+    DEFAULT_DASHBOARD_URL, DEFAULT_GATEWAY_URL, GATEWAY_URL_ENV, ProfileRecord, ProfilesFile,
+    resolve_gateway_url_with, vault_token_key,
 };
 use goodfetch_cloud_client::token::{
     CLOUD_TOKEN_ENV, CredentialKind, CredentialSource, TokenError, is_placeholder_token,
     is_valid_named_token, is_valid_pipeline_pass, read_cloud_token_with, redact_secrets,
     resolve_direct_credential, validate_direct_credential,
 };
-use goodfetch_core::ConfigPaths;
+use goodfetch_core::{ConfigPaths, ExitCode};
 use p256::ecdsa::{Signature, VerifyingKey, signature::Verifier};
 use secrecy::ExposeSecret;
 use secrecy::SecretString;
@@ -251,6 +253,47 @@ fn secret_bearing_structs_redact_debug_and_isolate_cloud_token_env_from_local_to
     })
     .expect("reads GOODFETCH_CLOUD_TOKEN");
     assert_eq!(cloud_env.expose_secret(), VALID_TOKEN_B);
+
+    // Strictly reads GOODFETCH_CLOUD_URL for gateway origin, never GOODFETCH_URL (local engine daemon).
+    assert_eq!(GATEWAY_URL_ENV, "GOODFETCH_CLOUD_URL");
+    let profile = ProfileRecord {
+        tenant_id: "11111111-2222-4333-8111-555555555555".to_owned(),
+        tenant_slug: "acme".to_owned(),
+        tenant_name: "Acme".to_owned(),
+        role: "operator".to_owned(),
+        token_id: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".to_owned(),
+        token_name: "dev".to_owned(),
+        dashboard_url: DEFAULT_DASHBOARD_URL.to_owned(),
+        gateway_url: "https://profile.goodfetch.dev".to_owned(),
+    };
+    let only_local_engine_url = resolve_gateway_url_with(None, Some(&profile), |name| {
+        if name == "GOODFETCH_URL" {
+            Some("http://127.0.0.1:41234".to_owned())
+        } else {
+            None
+        }
+    })
+    .expect("falls back to profile when only local GOODFETCH_URL is set");
+    assert_eq!(only_local_engine_url, "https://profile.goodfetch.dev");
+
+    let cloud_url_env = resolve_gateway_url_with(None, Some(&profile), |name| match name {
+        "GOODFETCH_URL" => Some("http://127.0.0.1:41234".to_owned()),
+        "GOODFETCH_CLOUD_URL" => Some("https://staging.api.goodfetch.dev/".to_owned()),
+        _ => None,
+    })
+    .expect("reads GOODFETCH_CLOUD_URL");
+    assert_eq!(cloud_url_env, "https://staging.api.goodfetch.dev");
+
+    let flag_wins = resolve_gateway_url_with(
+        Some("http://127.0.0.1:3500/"),
+        Some(&profile),
+        |name| match name {
+            "GOODFETCH_CLOUD_URL" => Some("https://staging.api.goodfetch.dev".to_owned()),
+            _ => None,
+        },
+    )
+    .expect("flag overrides env");
+    assert_eq!(flag_wins, "http://127.0.0.1:3500");
 }
 
 #[derive(Debug, Parser)]
@@ -441,4 +484,150 @@ fn dpop_generates_valid_es256_p1363_proofs_with_public_jwk_only_normalized_htu_a
         );
         assert!(payload["iat"].as_i64().is_some());
     }
+}
+
+#[test]
+fn parse_gateway_http_error_preserves_singular_path_arrival_file_and_path_and_active_codes() {
+    // 1. Singular `path` on `too_many_files` and `archive_refused` is preserved in message and code.
+    let too_many = parse_gateway_http_error(
+        reqwest::StatusCode::UNPROCESSABLE_ENTITY,
+        r#"{"error":"too_many_files","reason":"too_many_files","message":"archive contains too many files","path":"extra/file_5001.txt"}"#,
+        &[],
+    );
+    assert_eq!(too_many.error_code(), "too_many_files");
+    assert_eq!(too_many.exit_code(), ExitCode::InvalidInput);
+    assert!(
+        too_many.to_string().contains("[path: extra/file_5001.txt]"),
+        "expected singular path in message: {too_many}"
+    );
+
+    let refused = parse_gateway_http_error(
+        reqwest::StatusCode::UNPROCESSABLE_ENTITY,
+        r#"{"error":"archive_refused","reason":"symlink_refused","message":"symbolic links are not allowed","path":"src/link.ts"}"#,
+        &[],
+    );
+    assert_eq!(refused.error_code(), "archive_refused");
+    assert_eq!(refused.exit_code(), ExitCode::InvalidInput);
+    let refused_msg = refused.to_string();
+    assert!(
+        refused_msg.contains("(reason: symlink_refused)"),
+        "got: {refused_msg}"
+    );
+    assert!(
+        refused_msg.contains("[path: src/link.ts]"),
+        "got: {refused_msg}"
+    );
+
+    // 2. Plural `paths` on `ignored_files_refused` remains preserved.
+    let ignored = parse_gateway_http_error(
+        reqwest::StatusCode::UNPROCESSABLE_ENTITY,
+        r#"{"error":"ignored_files_refused","message":"ignored files present","paths":[".env","node_modules/a.js"]}"#,
+        &[],
+    );
+    assert_eq!(ignored.error_code(), "ignored_files_refused");
+    assert!(
+        ignored
+            .to_string()
+            .contains("[paths: .env, node_modules/a.js]"),
+        "got: {ignored}"
+    );
+
+    // 3. `ArrivalIssue` preserves BOTH `file` and `path` (`file:path`) without hiding `path`.
+    let arrival = parse_gateway_http_error(
+        reqwest::StatusCode::UNPROCESSABLE_ENTITY,
+        r#"{"error":"arrival_refused","message":"Recipe Arrival validation refused this upload.","issues":[{"file":"goodfetch-cloud.toml","path":"access.sites","message":"must be array"},{"file":"steps.json","path":"","message":"invalid step"},{"file":"","path":"runtime.language","message":"unsupported"},{"file":"","path":"","message":"corrupt archive"}]}"#,
+        &[],
+    );
+    assert_eq!(arrival.error_code(), "arrival_refused");
+    assert_eq!(arrival.exit_code(), ExitCode::InvalidInput);
+    let arrival_msg = arrival.to_string();
+    assert!(
+        arrival_msg.contains("goodfetch-cloud.toml:access.sites: must be array"),
+        "expected file:path preserved, got: {arrival_msg}"
+    );
+    assert!(
+        arrival_msg.contains("steps.json: invalid step"),
+        "expected file-only fallback, got: {arrival_msg}"
+    );
+    assert!(
+        arrival_msg.contains("runtime.language: unsupported"),
+        "expected path-only fallback, got: {arrival_msg}"
+    );
+    assert!(
+        arrival_msg.contains("package: corrupt archive"),
+        "expected package fallback when both empty, got: {arrival_msg}"
+    );
+
+    // 4. All active gateway error codes map directly instead of collapsing to `gateway_error`.
+    let cases = [
+        (
+            reqwest::StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "invalid_request",
+            ExitCode::InvalidInput,
+        ),
+        (
+            reqwest::StatusCode::UNAUTHORIZED,
+            "pass_expired",
+            "pass_expired",
+            ExitCode::Auth,
+        ),
+        (
+            reqwest::StatusCode::UNAUTHORIZED,
+            "pass_refused",
+            "pass_refused",
+            ExitCode::Auth,
+        ),
+        (
+            reqwest::StatusCode::FORBIDDEN,
+            "access_removed",
+            "access_removed",
+            ExitCode::Auth,
+        ),
+        (
+            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            "access_state_uncertain",
+            "access_state_uncertain",
+            ExitCode::General,
+        ),
+        (
+            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            "competing_delete_in_flight",
+            "competing_delete_in_flight",
+            ExitCode::General,
+        ),
+        (
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "internal_error",
+            ExitCode::General,
+        ),
+    ];
+    for (status, wire_code, expected_code, expected_exit) in cases {
+        let body = serde_json::json!({
+            "error": wire_code,
+            "message": format!("gateway returned {wire_code}"),
+        })
+        .to_string();
+        let parsed = parse_gateway_http_error(status, &body, &[]);
+        assert_eq!(
+            parsed.error_code(),
+            expected_code,
+            "wrong mapped code for {wire_code}"
+        );
+        assert_eq!(
+            parsed.exit_code(),
+            expected_exit,
+            "wrong exit code for {wire_code}"
+        );
+    }
+
+    // 5. Dead `parent_conflict` is no longer a mapped code (falls through to `gateway_error`).
+    let dead = parse_gateway_http_error(
+        reqwest::StatusCode::CONFLICT,
+        r#"{"error":"parent_conflict","message":"legacy"}"#,
+        &[],
+    );
+    assert_eq!(dead.error_code(), "gateway_error");
+    assert_eq!(dead.exit_code(), ExitCode::General);
 }

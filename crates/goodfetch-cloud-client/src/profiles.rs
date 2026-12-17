@@ -23,8 +23,9 @@ pub const DEFAULT_GATEWAY_URL: &str = "https://eu.api.goodfetch.dev";
 /// Environment variable overriding the Dashboard origin.
 pub const DASHBOARD_URL_ENV: &str = "GOODFETCH_DASHBOARD_URL";
 
-/// Environment variable overriding the Gateway origin.
-pub const GATEWAY_URL_ENV: &str = "GOODFETCH_URL";
+/// Environment variable overriding the Goodfetch Cloud Gateway origin.
+/// Never reads `GOODFETCH_URL`, which is reserved for local engine daemon connections.
+pub const GATEWAY_URL_ENV: &str = "GOODFETCH_CLOUD_URL";
 
 const MAX_PROFILE_NAME_LEN: usize = 64;
 
@@ -177,16 +178,20 @@ pub fn normalize_origin_url(raw: &str) -> Result<String, ProfileError> {
     Ok(normalized)
 }
 
-fn resolve_service_url(
+fn resolve_service_url_with<F>(
     flag: Option<&str>,
     env_name: &str,
     profile_url: Option<&str>,
     default_url: &str,
-) -> Result<String, ProfileError> {
+    lookup: F,
+) -> Result<String, ProfileError>
+where
+    F: FnOnce(&str) -> Option<String>,
+{
     if let Some(raw) = flag {
         return normalize_origin_url(raw);
     }
-    if let Ok(env_val) = env::var(env_name)
+    if let Some(env_val) = lookup(env_name)
         && !env_val.trim().is_empty()
     {
         return normalize_origin_url(&env_val);
@@ -202,24 +207,39 @@ pub fn resolve_dashboard_url(
     flag: Option<&str>,
     profile: Option<&ProfileRecord>,
 ) -> Result<String, ProfileError> {
-    resolve_service_url(
+    resolve_service_url_with(
         flag,
         DASHBOARD_URL_ENV,
         profile.map(|rec| rec.dashboard_url.as_str()),
         DEFAULT_DASHBOARD_URL,
+        |name| env::var(name).ok(),
     )
 }
 
-/// Resolves the Gateway base URL: explicit flag -> `GOODFETCH_URL` -> profile -> default.
+/// Resolves the Gateway base URL: explicit flag -> `GOODFETCH_CLOUD_URL` -> profile -> default.
 pub fn resolve_gateway_url(
     flag: Option<&str>,
     profile: Option<&ProfileRecord>,
 ) -> Result<String, ProfileError> {
-    resolve_service_url(
+    resolve_gateway_url_with(flag, profile, |name| env::var(name).ok())
+}
+
+/// Resolves the Gateway base URL using a caller-provided environment lookup
+/// (strictly reading `GOODFETCH_CLOUD_URL`, never `GOODFETCH_URL`).
+pub fn resolve_gateway_url_with<F>(
+    flag: Option<&str>,
+    profile: Option<&ProfileRecord>,
+    lookup: F,
+) -> Result<String, ProfileError>
+where
+    F: FnOnce(&str) -> Option<String>,
+{
+    resolve_service_url_with(
         flag,
         GATEWAY_URL_ENV,
         profile.map(|rec| rec.gateway_url.as_str()),
         DEFAULT_GATEWAY_URL,
+        lookup,
     )
 }
 

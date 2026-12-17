@@ -96,35 +96,44 @@ pub struct ContainerRunSpec {
     pub extra_args: Vec<String>,
 }
 
-/// Illustrative local Cloud compute cost estimate printed after container runs.
+/// Illustrative local Goodfetch Cloud Machine time estimate printed after container runs.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CloudCostEstimate {
     pub memory_mib: u32,
     pub duration_ms: u64,
-    pub compute_units: f64,
-    pub estimated_usd: f64,
+    pub gib_hours: f64,
+    pub estimated_eur: f64,
     pub note: String,
 }
 
 /// Default memory assumed when neither `--memory` nor `[run].memory_mib` is set (1024 MiB).
 pub const DEFAULT_CONTAINER_MEMORY_MIB: u32 = 1024;
 
-/// Illustrative reference rate per compute-unit-hour (1 GiB RAM for 1 hour) for local estimates.
-const ILLUSTRATIVE_USD_PER_CU_HOUR: f64 = 0.25;
+/// Provisional EU Machine time rate in EUR per binary GiB-hour (`1,073,741,824` bytes for 1 hour).
+pub const PROVISIONAL_EU_EUR_PER_GIB_HOUR: f64 = 0.024;
 
-/// Computes an illustrative Cloud compute estimate from container memory (MiB) and run duration.
+/// Computes an illustrative Goodfetch Cloud Machine time estimate from container memory (MiB) and run duration.
 pub fn estimate_cloud_cost(memory_mib: u32, duration_ms: u64) -> CloudCostEstimate {
     let gib = f64::from(memory_mib.max(128)) / 1024.0;
     let hours = (duration_ms as f64) / 3_600_000.0;
-    let compute_units = gib * hours;
-    let estimated_usd = compute_units * ILLUSTRATIVE_USD_PER_CU_HOUR;
+    let gib_hours = gib * hours;
+    let estimated_eur = gib_hours * PROVISIONAL_EU_EUR_PER_GIB_HOUR;
     CloudCostEstimate {
         memory_mib,
         duration_ms,
-        compute_units,
-        estimated_usd,
-        note: "Illustrative local compute estimate (1 CU = 1 GiB RAM for 1 hour).".to_owned(),
+        gib_hours,
+        estimated_eur,
+        note: "Provisional EU Machine time estimate (€0.024 per binary GiB-hour; see goodfetch.dev/pricing)."
+            .to_owned(),
     }
+}
+
+/// Formats a human-readable summary line for a local Goodfetch Cloud Machine time estimate.
+pub fn format_cost_estimate_line(est: &CloudCostEstimate) -> String {
+    format!(
+        "estimated Cloud Machine time: {:.6} GiB-h (~€{:.4} EUR at {} MiB for {} ms; {})",
+        est.gib_hours, est.estimated_eur, est.memory_mib, est.duration_ms, est.note
+    )
 }
 
 /// Rewrites a host loopback URL (`127.0.0.1`) so containers on macOS/Windows reach host loopback

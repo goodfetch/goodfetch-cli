@@ -334,15 +334,15 @@ async fn push_warns_storage_on_stderr_keeps_stdout_strict_7_key_json_supports_al
             )
             .await;
         }
-        // 6. Single push -> 409 parent_conflict -> ExitCode::General (1)
+        // 6. Single push -> 503 competing_delete_in_flight -> ExitCode::General (1)
         {
-            let (mut stream, _) = listener.accept().await.expect("accept 409");
+            let (mut stream, _) = listener.accept().await.expect("accept 503");
             let _ = read_req(&mut stream).await.expect("req");
             write_resp(
                 &mut stream,
-                "409 Conflict",
+                "503 Service Unavailable",
                 &[("Content-Type", "application/json")],
-                br#"{"error":"parent_conflict","message":"parent diverged"}"#,
+                br#"{"error":"competing_delete_in_flight","message":"competing retention delete in flight; retry shortly"}"#,
             )
             .await;
         }
@@ -391,12 +391,12 @@ async fn push_warns_storage_on_stderr_keeps_stdout_strict_7_key_json_supports_al
         "expected unignored storage/ warning on stderr, got: {stderr_text}"
     );
 
-    // Semantic HTTP error exit code mappings: 403->2, 422->3, 404->5, 409->1
-    for expected_exit in [
-        ExitCode::Auth,
-        ExitCode::InvalidInput,
-        ExitCode::NotFound,
-        ExitCode::General,
+    // Semantic HTTP error exit code & error code mappings: 403->2, 422->3, 404->5, 503->1
+    for (expected_exit, expected_code) in [
+        (ExitCode::Auth, "forbidden"),
+        (ExitCode::InvalidInput, "ignored_files_refused"),
+        (ExitCode::NotFound, "version_not_found"),
+        (ExitCode::General, "competing_delete_in_flight"),
     ] {
         let mut o = Vec::new();
         let mut e = Vec::new();
@@ -420,6 +420,7 @@ async fn push_warns_storage_on_stderr_keeps_stdout_strict_7_key_json_supports_al
         .await;
         assert_eq!(res.exit_code, expected_exit);
         let err_json: serde_json::Value = serde_json::from_slice(&o).expect("error json on stdout");
+        assert_eq!(err_json["error"]["code"], expected_code);
         assert_eq!(err_json["error"]["exit_code"], expected_exit.as_u8());
     }
 
