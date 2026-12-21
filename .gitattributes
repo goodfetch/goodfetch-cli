@@ -5,3 +5,4 @@
 *.mjs text eol=lf
 *.rb text eol=lf
 *.md text eol=lf
+crates/goodfetch-local/starters/** text eol=lf

@@ -1,0 +1,5 @@
+{
+  "url": "https://proving-ground.goodfetch.dev/",
+  "prompt": "Fetch the page and report its title and main heading.",
+  "model": "local-stub"
+}

@@ -1,0 +1,17 @@
+name = "empty"
+main = "src/main.ts"
+
+[runtime]
+language = "node"
+
+[run]
+memory_mib = 256
+
+[[inputs]]
+name = "message"
+label = "Message"
+description = "Text written into the run's Output directory."
+type = "text"
+required = false
+default = "Hello from Goodfetch."
+examples = ["Hello from Goodfetch."]

@@ -1,0 +1,14 @@
+{
+  "name": "empty",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "start": "node src/main.ts",
+    "test": "node --test src/main.test.ts"
+  },
+  "dependencies": {}
+}

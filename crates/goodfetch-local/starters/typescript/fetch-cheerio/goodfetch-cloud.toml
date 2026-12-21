@@ -1,0 +1,20 @@
+name = "fetch-cheerio"
+main = "src/main.ts"
+
+[runtime]
+language = "node"
+
+[run]
+memory_mib = 256
+
+[access]
+sites = ["proving-ground.goodfetch.dev"]
+
+[[inputs]]
+name = "url"
+label = "Page URL"
+description = "Page to fetch and parse. Starts on Goodfetch's Proving ground."
+type = "url"
+required = false
+default = "https://proving-ground.goodfetch.dev/"
+examples = ["https://proving-ground.goodfetch.dev/"]
