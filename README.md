@@ -73,7 +73,7 @@ Credentials, local Secrets (up to 64 KiB each, readable offline), and pairing ma
 - `crates/goodfetch-cloud-client`: Goodfetch Cloud authentication, secrets, registry, and API commands.
 - `crates/goodfetch-step-format`: Canonical AST, validation, caps, RE2 checks, access/inputs derivation, JSON Schema, and conformance vectors for step-list Recipes (`steps.json`, `format = "1"`).
 - `crates/goodfetch-step-runner`: Strict native-ops step-list executor for step-list Recipes over `goodfetch-protocol`.
-- `crates/goodfetch-local`: Local Recipe runner, validation, scaffolding, and diagnostics.
+- `crates/goodfetch-local`: Local Recipe runner, validation, scaffolding, and diagnostics. Third-party `MIT-0` Starters are mirrored under `crates/goodfetch-local/starters/` with their source commit and canonical tree digests recorded in `STARTERS_SYNC.json`; refresh or verify the mirror against a local Starters checkout with `cargo run -p goodfetch-local --example sync_starters -- --source <path> [--check]`.
 - `crates/goodfetch-cli`: `goodfetch` binary entry point and `upgrade` command.
 
 ## License
