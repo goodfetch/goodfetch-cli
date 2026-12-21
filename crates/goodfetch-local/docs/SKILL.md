@@ -18,7 +18,7 @@ Use `goodfetch` to scaffold, validate, run, test, and publish Goodfetch Recipes 
 ### Local Development & Diagnostics (Offline)
 - `goodfetch init [DIR] [--template <name>] [--language <typescript|python|rust>] [--name <slug>] [--list]`
   - Scaffolds one of the 12 offline Starters in order: `browser` (default, Collie), `crawl` (Foxhound), `crawlee-cheerio`, `crawlee-beautifulsoup`, `scrapy`, `fetch-cheerio`, `requests-beautifulsoup`, `crawlee-playwright`, `playwright`, `pydantic-ai`, `langgraph`, and `empty` (`typescript`, `python`).
-  - Generates polite-by-default code (`robots.txt`, 1 req/s, 20-page sample, `proving-ground.goodfetch.dev`, zero proxy) with `AGENTS.md`, lockfile, test file, `input.schema.json`, and `storage/` in `.goodfetchignore`.
+  - Generates polite-by-default code (`robots.txt`, 1 req/s, 20-page sample, `proving-ground.goodfetch.dev`, zero proxy) with `AGENTS.md`, pinned lockfile, test file, `input.sample.json` and `README.md` (third-party Starters) or `input.schema.json` (engine Starters), and `storage/` in `.goodfetchignore`.
   - Never overwrites existing files.
 - `goodfetch validate [DIR] [--json]`
   - Validates `goodfetch-recipe.toml` and/or `goodfetch-cloud.toml` (against Draft 2020-12 `goodfetch-cloud.schema.json`), `input.schema.json`, Dataset JSON Schemas and `field_rules`, directory-pruned `.goodfetchignore` / `ALWAYS_IGNORED` preview, and the deterministic `#1664` SHA-256 tree digest offline.

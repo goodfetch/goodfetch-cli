@@ -84,3 +84,5 @@ Dual-licensed under either of:
 - Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
 
 at your option.
+
+Files scaffolded by `goodfetch init` are licensed under [MIT-0](crates/goodfetch-local/starters/LICENSE) (MIT No Attribution).

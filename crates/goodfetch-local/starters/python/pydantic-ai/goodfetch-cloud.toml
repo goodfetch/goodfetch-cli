@@ -1,0 +1,38 @@
+name = "pydantic-ai"
+main = "main.py"
+
+[runtime]
+language = "python"
+
+[run]
+memory_mib = 256
+
+[access]
+sites = ["proving-ground.goodfetch.dev"]
+
+[[inputs]]
+name = "url"
+label = "Page URL"
+description = "Page the agent fetches politely before summarizing. Starts on Goodfetch's Proving ground."
+type = "url"
+required = false
+default = "https://proving-ground.goodfetch.dev/"
+examples = ["https://proving-ground.goodfetch.dev/"]
+
+[[inputs]]
+name = "prompt"
+label = "Prompt"
+description = "Instruction for the agent."
+type = "text"
+required = false
+default = "Fetch the page and report its title and main heading."
+examples = ["Fetch the page and report its title and main heading."]
+
+[[inputs]]
+name = "model"
+label = "Model"
+description = "Model identifier (needs OPENAI_API_KEY as a Secret before a first run). Use \"local-stub\" for offline testing with no paid model."
+type = "text"
+required = false
+default = "openai:gpt-4o-mini"
+examples = ["openai:gpt-4o-mini", "local-stub"]

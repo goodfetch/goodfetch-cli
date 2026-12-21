@@ -13,6 +13,7 @@ description = "Local Recipe execution, validation, scaffolding, and diagnostics 
 aho-corasick = "1.1.5"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "ws", "tokio", "query"] }
 clap.workspace = true
+flate2.workspace = true
 getrandom.workspace = true
 goodfetch-core.workspace = true
 goodfetch-step-format.workspace = true
@@ -25,6 +26,7 @@ secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 subtle = "2.6.1"
+tar.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 time.workspace = true
@@ -33,6 +35,10 @@ toml_edit.workspace = true
 url.workspace = true
 uuid.workspace = true
 zeroize.workspace = true
+
+[build-dependencies]
+flate2.workspace = true
+tar.workspace = true
 
 [dev-dependencies]
 futures-util.workspace = true

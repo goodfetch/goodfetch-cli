@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashSet};
+use std::path::Path;
 
 use clap::Parser;
 use goodfetch_core::digest::{DigestInputFile, recipe_tree_digest};
@@ -12,6 +13,7 @@ use goodfetch_local::secrets::GOODFETCH_CLOUD_TOKEN_ENV;
 use goodfetch_local::skill::{HelpArgs, dispatch_help};
 use goodfetch_local::validate::{ValidateArgs, ValidateError, execute_validate};
 use secrecy::ExposeSecret;
+use serde::Deserialize;
 use serde_json::json;
 use tempfile::TempDir;
 
@@ -111,7 +113,7 @@ fn init_catalog_orders_all_12_starters_defaults_to_browser_scaffolds_distinct_fi
                 dir: Some(dir.clone()),
                 template: starter.name.to_owned(),
                 language: Some(lang.to_owned()),
-                name: Some(slug.clone()),
+                name: None,
                 list: false,
             })
             .unwrap_or_else(|err| panic!("init {} / {} failed: {err}", starter.name, lang));
@@ -124,18 +126,6 @@ fn init_catalog_orders_all_12_starters_defaults_to_browser_scaffolds_distinct_fi
                 starter.name,
                 lang
             );
-            assert!(
-                !dir.join("README.md").exists(),
-                "{} / {} must not emit README.md",
-                starter.name,
-                lang
-            );
-            assert!(
-                dir.join("input.schema.json").is_file(),
-                "{} / {} must include input.schema.json",
-                starter.name,
-                lang
-            );
             let ignore_text =
                 std::fs::read_to_string(dir.join(".goodfetchignore")).expect("read ignore");
             assert!(
@@ -143,27 +133,136 @@ fn init_catalog_orders_all_12_starters_defaults_to_browser_scaffolds_distinct_fi
                 ".goodfetchignore must include storage/"
             );
 
+            if starter.uses_engine {
+                assert!(
+                    !dir.join("README.md").exists(),
+                    "engine starter {} / {} keeps layout without README.md",
+                    starter.name,
+                    lang
+                );
+                assert!(
+                    dir.join("input.schema.json").is_file(),
+                    "engine starter {} / {} must include input.schema.json",
+                    starter.name,
+                    lang
+                );
+            } else {
+                assert_eq!(
+                    report.name, starter.name,
+                    "default third-party starter init must preserve mirrored manifest name"
+                );
+                let readme = std::fs::read_to_string(dir.join("README.md")).unwrap_or_else(|err| {
+                    panic!(
+                        "third-party starter {} / {} must emit README.md: {err}",
+                        starter.name, lang
+                    )
+                });
+                assert!(
+                    readme.contains(
+                        "Goodfetch tests this Starter every day. The framework belongs to its authors."
+                    ),
+                    "{} / {} README.md missing required attribution notice",
+                    starter.name,
+                    lang
+                );
+                if starter.name == "scrapy" {
+                    assert!(
+                        readme.contains("Scrapy is a trademark of Zyte Group Limited."),
+                        "scrapy README.md missing Zyte trademark attribution"
+                    );
+                }
+
+                assert!(
+                    !dir.join("input.schema.json").exists(),
+                    "third-party starter {} / {} must not emit synthetic input.schema.json",
+                    starter.name,
+                    lang
+                );
+                let sample_raw = std::fs::read_to_string(dir.join("input.sample.json"))
+                    .unwrap_or_else(|err| {
+                        panic!(
+                            "third-party starter {} / {} must emit input.sample.json: {err}",
+                            starter.name, lang
+                        )
+                    });
+                let sample_json: serde_json::Value = serde_json::from_str(&sample_raw)
+                    .expect("input.sample.json must be valid JSON");
+                assert!(
+                    sample_json.is_object(),
+                    "{} / {} input.sample.json must be a JSON object",
+                    starter.name,
+                    lang
+                );
+
+                if matches!(starter.name, "crawlee-playwright" | "playwright") {
+                    assert!(
+                        dir.join("Dockerfile").is_file(),
+                        "{} / {} must include Dockerfile",
+                        starter.name,
+                        lang
+                    );
+                }
+                if matches!(starter.name, "pydantic-ai" | "langgraph") {
+                    let cloud_toml = std::fs::read_to_string(dir.join("goodfetch-cloud.toml"))
+                        .expect("read goodfetch-cloud.toml");
+                    assert!(
+                        !cloud_toml.contains("handed"),
+                        "{} / {} must not force access.handed so local-stub works offline",
+                        starter.name,
+                        lang
+                    );
+                }
+            }
+
             match lang {
                 "typescript" => {
                     assert!(dir.join("package.json").is_file());
                     assert!(dir.join("package-lock.json").is_file());
                     assert!(dir.join("src/main.ts").is_file());
                     assert!(dir.join("src/main.test.ts").is_file());
-                    let lock_json: serde_json::Value = serde_json::from_str(
-                        &std::fs::read_to_string(dir.join("package-lock.json")).expect("read lock"),
-                    )
-                    .expect("package-lock.json must be valid JSON");
+                    let lock_raw =
+                        std::fs::read_to_string(dir.join("package-lock.json")).expect("read lock");
+                    let lock_json: serde_json::Value = serde_json::from_str(&lock_raw)
+                        .expect("package-lock.json must be valid JSON");
                     assert_eq!(lock_json["lockfileVersion"], 3);
                     if !starter.uses_engine {
-                        let src = std::fs::read_to_string(dir.join("src/main.ts"))
-                            .expect("read main.ts")
-                            .replace(&slug, "NAME");
-                        if starter.name == "langgraph" {
-                            let pkg = std::fs::read_to_string(dir.join("package.json"))
-                                .expect("read langgraph package.json");
+                        let pkg_raw =
+                            std::fs::read_to_string(dir.join("package.json")).expect("read pkg");
+                        let pkg_json: serde_json::Value = serde_json::from_str(&pkg_raw)
+                            .expect("package.json must be valid JSON");
+                        for section in ["dependencies", "devDependencies"] {
+                            if let Some(map) = pkg_json.get(section).and_then(|v| v.as_object()) {
+                                for (dep, ver) in map {
+                                    let ver_str = ver.as_str().expect("dep version string");
+                                    assert!(
+                                        !ver_str.starts_with('^')
+                                            && !ver_str.starts_with('~')
+                                            && !ver_str.starts_with('>')
+                                            && !ver_str.starts_with('<'),
+                                        "{} / {} package.json {section}.{dep} must be exact-pinned, got `{ver_str}`",
+                                        starter.name,
+                                        lang
+                                    );
+                                }
+                            }
+                        }
+                        if starter.name != "empty" {
+                            let packages_count = lock_json["packages"]
+                                .as_object()
+                                .map_or(0, serde_json::Map::len);
                             assert!(
-                                pkg.contains("@langchain/langgraph"),
-                                "langgraph package.json must depend on @langchain/langgraph: {pkg}"
+                                packages_count > 1,
+                                "{} / {} package-lock.json must contain real resolved packages, got {packages_count}",
+                                starter.name,
+                                lang
+                            );
+                        }
+                        let src =
+                            std::fs::read_to_string(dir.join("src/main.ts")).expect("read main.ts");
+                        if starter.name == "langgraph" {
+                            assert!(
+                                pkg_raw.contains("@langchain/langgraph"),
+                                "langgraph package.json must depend on @langchain/langgraph: {pkg_raw}"
                             );
                             assert!(
                                 src.contains("@langchain/langgraph"),
@@ -183,9 +282,45 @@ fn init_catalog_orders_all_12_starters_defaults_to_browser_scaffolds_distinct_fi
                     assert!(dir.join("main.py").is_file());
                     assert!(dir.join("test_main.py").is_file());
                     if !starter.uses_engine {
-                        let src = std::fs::read_to_string(dir.join("main.py"))
-                            .expect("read main.py")
-                            .replace(&slug, "NAME");
+                        let pyproject_raw = std::fs::read_to_string(dir.join("pyproject.toml"))
+                            .expect("read pyproject.toml");
+                        let pyproject_doc: toml_edit::DocumentMut =
+                            pyproject_raw.parse().expect("parse pyproject.toml");
+                        if let Some(deps) = pyproject_doc
+                            .get("project")
+                            .and_then(|p| p.get("dependencies"))
+                            .and_then(|d| d.as_array())
+                        {
+                            for item in deps {
+                                let spec = item.as_str().expect("dep spec string");
+                                assert!(
+                                    spec.contains("==")
+                                        && !spec.contains(">=")
+                                        && !spec.contains('^'),
+                                    "{} / {} pyproject.toml dep `{spec}` must be exact-pinned with `==`",
+                                    starter.name,
+                                    lang
+                                );
+                            }
+                        }
+                        let lock_raw =
+                            std::fs::read_to_string(dir.join("uv.lock")).expect("read uv.lock");
+                        assert!(
+                            lock_raw.contains("version = 1"),
+                            "{} / {} uv.lock must be a valid uv lockfile",
+                            starter.name,
+                            lang
+                        );
+                        if starter.name != "empty" {
+                            assert!(
+                                lock_raw.matches("[[package]]").count() > 1,
+                                "{} / {} uv.lock must contain real resolved packages",
+                                starter.name,
+                                lang
+                            );
+                        }
+                        let src =
+                            std::fs::read_to_string(dir.join("main.py")).expect("read main.py");
                         assert!(
                             py_sources.insert(src),
                             "third-party Python starter `{}` must have distinct code",
@@ -202,12 +337,19 @@ fn init_catalog_orders_all_12_starters_defaults_to_browser_scaffolds_distinct_fi
                 other => panic!("unexpected language {other}"),
             }
 
-            // Every scaffolded Starter must pass `goodfetch validate` offline with a valid #1664 digest!
+            // Every scaffolded Starter must pass `goodfetch validate` offline with 0 warnings and a valid #1664 digest!
             let val = execute_validate(&ValidateArgs {
                 dir: Some(dir.clone()),
             })
             .unwrap_or_else(|err| panic!("validate {} / {} failed: {err}", starter.name, lang));
             assert!(val.valid);
+            assert!(
+                val.warnings.is_empty(),
+                "validate {} / {} returned unexpected warnings: {:?}",
+                starter.name,
+                lang,
+                val.warnings
+            );
             assert_eq!(val.made_of, MadeOf::Code);
             assert_eq!(val.needs_engine, starter.uses_engine);
             match starter.name {
@@ -253,6 +395,171 @@ fn init_catalog_orders_all_12_starters_defaults_to_browser_scaffolds_distinct_fi
     })
     .expect("validate");
     assert_eq!(val.digest, expected_digest.digest);
+}
+
+#[derive(Debug, Deserialize)]
+struct StartersSyncManifest {
+    schema_version: u32,
+    source_commit: String,
+    license: String,
+    starters: Vec<StarterSyncEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct StarterSyncEntry {
+    language: String,
+    name: String,
+    file_count: usize,
+    digest: String,
+}
+
+#[test]
+fn init_third_party_starters_match_sync_manifest_byte_for_byte_and_name_override_preserves_lockfiles()
+ {
+    let starters_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("starters");
+    let sync_raw = std::fs::read_to_string(starters_root.join("STARTERS_SYNC.json"))
+        .expect("read STARTERS_SYNC.json");
+    let sync: StartersSyncManifest =
+        serde_json::from_str(&sync_raw).expect("parse STARTERS_SYNC.json");
+    assert_eq!(sync.schema_version, 1);
+    assert_eq!(sync.license, "MIT-0");
+    assert_eq!(sync.source_commit.len(), 40);
+    assert!(
+        starters_root.join("LICENSE").is_file(),
+        "mirrored starters directory must include MIT-0 LICENSE"
+    );
+
+    // Confirm 1-to-1 coverage between available_starters() third-party entries and STARTERS_SYNC.json.
+    let expected_pairs: HashSet<(String, String)> = available_starters()
+        .iter()
+        .filter(|s| !s.uses_engine)
+        .flat_map(|s| {
+            s.languages
+                .iter()
+                .map(|lang| ((*lang).to_owned(), s.name.to_owned()))
+        })
+        .collect();
+    let manifest_pairs: HashSet<(String, String)> = sync
+        .starters
+        .iter()
+        .map(|e| (e.language.clone(), e.name.clone()))
+        .collect();
+    assert_eq!(manifest_pairs, expected_pairs);
+    assert_eq!(sync.starters.len(), 11);
+
+    let tmp = TempDir::new().expect("tempdir");
+
+    for entry in &sync.starters {
+        // Deliberately pass an unrelated directory name with `name: None` to verify byte-identical parity.
+        let out_dir = tmp
+            .path()
+            .join(format!("unrelated-dir-{}-{}", entry.language, entry.name));
+        let report = execute_init(&InitArgs {
+            dir: Some(out_dir.clone()),
+            template: entry.name.clone(),
+            language: Some(entry.language.clone()),
+            name: None,
+            list: false,
+        })
+        .unwrap_or_else(|err| panic!("init {} / {} failed: {err}", entry.language, entry.name));
+
+        assert_eq!(report.name, entry.name);
+        assert_eq!(report.files.len(), entry.file_count);
+
+        let val = execute_validate(&ValidateArgs {
+            dir: Some(out_dir.clone()),
+        })
+        .unwrap_or_else(|err| panic!("validate {} / {} failed: {err}", entry.language, entry.name));
+        assert!(val.valid);
+        assert!(val.warnings.is_empty());
+        assert_eq!(val.file_count, entry.file_count);
+        assert_eq!(
+            val.digest, entry.digest,
+            "default init output for {}/{} must match STARTERS_SYNC.json #1664 digest",
+            entry.language, entry.name
+        );
+
+        let mirror_dir = starters_root.join(&entry.language).join(&entry.name);
+        let emitted_files =
+            goodfetch_core::ignore::collect_directory_files(&out_dir).expect("walk emitted");
+        let mirrored_files =
+            goodfetch_core::ignore::collect_directory_files(&mirror_dir).expect("walk mirrored");
+        assert_eq!(
+            emitted_files.len(),
+            mirrored_files.len(),
+            "file count mismatch for {}/{}",
+            entry.language,
+            entry.name
+        );
+        for (emitted, mirrored) in emitted_files.iter().zip(mirrored_files.iter()) {
+            assert_eq!(emitted.path, mirrored.path);
+            assert_eq!(
+                emitted.bytes, mirrored.bytes,
+                "byte mismatch in {}/{}/{}",
+                entry.language, entry.name, emitted.path
+            );
+            assert!(
+                !emitted.bytes.contains(&b'\r'),
+                "embedded file {}/{}/{} must use LF line endings",
+                entry.language,
+                entry.name,
+                emitted.path
+            );
+        }
+    }
+
+    // Explicit `--name` rewrites ONLY `goodfetch-cloud.toml`'s top-level `name`, preserving lockfiles & all other files.
+    for (template, language, raw_name, expected_name) in [
+        (
+            "crawlee-cheerio",
+            "typescript",
+            "My Custom Scraper 42!",
+            "my-custom-scraper-42",
+        ),
+        ("pydantic-ai", "python", "team_agent", "team_agent"),
+        ("empty", "typescript", "99bottles", "r-99bottles"),
+    ] {
+        let custom_dir = tmp.path().join(format!("custom-{template}-{language}"));
+        let report = execute_init(&InitArgs {
+            dir: Some(custom_dir.clone()),
+            template: template.to_owned(),
+            language: Some(language.to_owned()),
+            name: Some(raw_name.to_owned()),
+            list: false,
+        })
+        .unwrap_or_else(|err| panic!("custom init {template}/{language} failed: {err}"));
+        assert_eq!(report.name, expected_name);
+
+        let val = execute_validate(&ValidateArgs {
+            dir: Some(custom_dir.clone()),
+        })
+        .unwrap_or_else(|err| panic!("validate custom {template}/{language} failed: {err}"));
+        assert!(val.valid);
+        assert!(val.warnings.is_empty());
+        assert_eq!(val.name.as_deref(), Some(expected_name));
+
+        let mirror_dir = starters_root.join(language).join(template);
+        let custom_files =
+            goodfetch_core::ignore::collect_directory_files(&custom_dir).expect("walk custom");
+        let mirrored_files =
+            goodfetch_core::ignore::collect_directory_files(&mirror_dir).expect("walk mirrored");
+        assert_eq!(custom_files.len(), mirrored_files.len());
+        for (custom, mirrored) in custom_files.iter().zip(mirrored_files.iter()) {
+            assert_eq!(custom.path, mirrored.path);
+            if custom.path == "goodfetch-cloud.toml" {
+                let text = std::str::from_utf8(&custom.bytes).expect("utf-8 manifest");
+                assert!(!custom.bytes.contains(&b'\r'));
+                let doc: toml_edit::DocumentMut = text.parse().expect("parse rewritten manifest");
+                assert_eq!(doc["name"].as_str(), Some(expected_name));
+            } else {
+                assert_eq!(
+                    custom.bytes, mirrored.bytes,
+                    "explicit --name must not mutate {language}/{template}/{}",
+                    custom.path
+                );
+            }
+        }
+    }
 }
 
 #[test]

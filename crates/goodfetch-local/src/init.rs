@@ -1,13 +1,20 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::io;
+use std::io::{self, Read as _};
 use std::path::PathBuf;
 
 use clap::Args;
+use flate2::read::GzDecoder;
 use goodfetch_core::output::{print_error, print_json};
 use goodfetch_core::{CliContext, CommandOutcome, ExitCode, OutputMode};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+use crate::manifest::CLOUD_MANIFEST_FILE;
+
+/// Deterministically packed build-time archive of mirrored third-party Starters (`MIT-0`).
+const EMBEDDED_STARTERS_TAR_GZ: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/starters.tar.gz"));
 
 /// CLI arguments for `goodfetch init`.
 #[derive(Debug, Clone, Args)]
@@ -23,7 +30,8 @@ pub struct InitArgs {
     #[arg(long, short = 'l')]
     pub language: Option<String>,
 
-    /// Recipe name written to the manifest (defaults to sanitized directory or template name).
+    /// Recipe name written to the manifest (optional override; third-party Starters keep their
+    /// mirrored manifest unchanged when omitted).
     #[arg(long)]
     pub name: Option<String>,
 
@@ -63,6 +71,8 @@ pub enum InitError {
     UnsupportedLanguage { template: String, language: String },
     #[error("refusing to overwrite existing file(s): {}", files.join(", "))]
     FilesAlreadyExist { files: Vec<String> },
+    #[error("embedded starter archive error: {0}")]
+    EmbeddedStarter(String),
     #[error("I/O error while initializing recipe: {0}")]
     Io(#[from] io::Error),
 }
@@ -73,7 +83,7 @@ impl InitError {
             Self::UnknownTemplate(_)
             | Self::UnsupportedLanguage { .. }
             | Self::FilesAlreadyExist { .. } => ExitCode::InvalidInput,
-            Self::Io(_) => ExitCode::General,
+            Self::EmbeddedStarter(_) | Self::Io(_) => ExitCode::General,
         }
     }
 
@@ -82,6 +92,7 @@ impl InitError {
             Self::UnknownTemplate(_) => "unknown_template",
             Self::UnsupportedLanguage { .. } => "unsupported_language",
             Self::FilesAlreadyExist { .. } => "files_already_exist",
+            Self::EmbeddedStarter(_) => "embedded_starter_error",
             Self::Io(_) => "init_io_error",
         }
     }
@@ -249,16 +260,20 @@ pub fn execute_init(args: &InitArgs) -> Result<InitReport, InitError> {
         None => std::env::current_dir()?,
     };
 
-    let recipe_name = sanitize_recipe_name(
-        args.name.as_deref().or_else(|| {
-            dir.file_name()
-                .and_then(|n| n.to_str())
-                .filter(|s| !s.is_empty())
-        }),
-        starter.name,
-    );
-
-    let files = render_starter_files(starter.name, language, &recipe_name);
+    let (recipe_name, files) = if starter.uses_engine {
+        let recipe_name = sanitize_recipe_name(
+            args.name.as_deref().or_else(|| {
+                dir.file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|s| !s.is_empty())
+            }),
+            starter.name,
+        );
+        let rendered = render_engine_starter_files(starter.name, language, &recipe_name);
+        (recipe_name, rendered)
+    } else {
+        load_third_party_starter_files(starter.name, language, args.name.as_deref())?
+    };
 
     // Pre-check EVERY target path before writing a single byte so existing files are never overwritten.
     let conflicts: Vec<String> = files
@@ -290,6 +305,101 @@ pub fn execute_init(args: &InitArgs) -> Result<InitReport, InitError> {
     })
 }
 
+fn load_third_party_starter_files(
+    template: &str,
+    language: &str,
+    explicit_name: Option<&str>,
+) -> Result<(String, BTreeMap<String, Vec<u8>>), InitError> {
+    let mut files = extract_embedded_starter(language, template)?;
+
+    if let Some(raw_name) = explicit_name {
+        let sanitized = sanitize_recipe_name(Some(raw_name), template);
+        let manifest_bytes = files.get(CLOUD_MANIFEST_FILE).ok_or_else(|| {
+            InitError::EmbeddedStarter(format!(
+                "starter `{language}/{template}` is missing `{CLOUD_MANIFEST_FILE}`"
+            ))
+        })?;
+        let updated = rewrite_cloud_manifest_name(manifest_bytes, &sanitized)?;
+        files.insert(CLOUD_MANIFEST_FILE.to_owned(), updated);
+        return Ok((sanitized, files));
+    }
+
+    let manifest_name = files
+        .get(CLOUD_MANIFEST_FILE)
+        .and_then(|bytes| read_cloud_manifest_name(bytes))
+        .unwrap_or_else(|| template.to_owned());
+    Ok((manifest_name, files))
+}
+
+fn extract_embedded_starter(
+    language: &str,
+    template: &str,
+) -> Result<BTreeMap<String, Vec<u8>>, InitError> {
+    let prefix = format!("{language}/{template}/");
+    let decoder = GzDecoder::new(EMBEDDED_STARTERS_TAR_GZ);
+    let mut archive = tar::Archive::new(decoder);
+    let entries = archive.entries().map_err(|err| {
+        InitError::EmbeddedStarter(format!("failed to read archive entries: {err}"))
+    })?;
+
+    let mut files = BTreeMap::new();
+    for entry_res in entries {
+        let mut entry = entry_res.map_err(|err| {
+            InitError::EmbeddedStarter(format!("failed to read archive entry: {err}"))
+        })?;
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let path_cow = entry.path().map_err(|err| {
+            InitError::EmbeddedStarter(format!("failed to read entry path: {err}"))
+        })?;
+        let raw_path = path_cow.to_string_lossy().replace('\\', "/");
+        let Some(rel) = raw_path.strip_prefix(&prefix) else {
+            continue;
+        };
+        if rel.is_empty()
+            || rel.starts_with('/')
+            || rel
+                .split('/')
+                .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        {
+            return Err(InitError::EmbeddedStarter(format!(
+                "invalid relative path `{rel}` in embedded starter `{language}/{template}`"
+            )));
+        }
+
+        let mut buf = Vec::new();
+        entry.read_to_end(&mut buf).map_err(|err| {
+            InitError::EmbeddedStarter(format!("failed to read `{raw_path}`: {err}"))
+        })?;
+        files.insert(rel.to_owned(), buf);
+    }
+
+    if files.is_empty() {
+        return Err(InitError::EmbeddedStarter(format!(
+            "no files found for embedded starter `{language}/{template}`"
+        )));
+    }
+    Ok(files)
+}
+
+fn read_cloud_manifest_name(raw: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(raw).ok()?;
+    let doc: toml_edit::DocumentMut = text.parse().ok()?;
+    doc.get("name")?.as_str().map(ToOwned::to_owned)
+}
+
+fn rewrite_cloud_manifest_name(raw: &[u8], new_name: &str) -> Result<Vec<u8>, InitError> {
+    let text = std::str::from_utf8(raw).map_err(|err| {
+        InitError::EmbeddedStarter(format!("`{CLOUD_MANIFEST_FILE}` is not valid UTF-8: {err}"))
+    })?;
+    let mut doc: toml_edit::DocumentMut = text.parse().map_err(|err| {
+        InitError::EmbeddedStarter(format!("`{CLOUD_MANIFEST_FILE}` failed to parse: {err}"))
+    })?;
+    doc["name"] = toml_edit::value(new_name);
+    Ok(doc.to_string().into_bytes())
+}
+
 fn sanitize_recipe_name(raw: Option<&str>, fallback: &str) -> String {
     let src = raw.unwrap_or(fallback);
     let mut cleaned = String::new();
@@ -314,11 +424,11 @@ fn sanitize_recipe_name(raw: Option<&str>, fallback: &str) -> String {
     prefixed.chars().take(64).collect()
 }
 
-fn render_starter_files(
+fn render_engine_starter_files(
     template: &str,
     language: &str,
     recipe_name: &str,
-) -> BTreeMap<String, String> {
+) -> BTreeMap<String, Vec<u8>> {
     let mut files = BTreeMap::new();
 
     // Every starter excludes `./storage/` in `.goodfetchignore` so local outputs stay out of digests.
@@ -331,38 +441,22 @@ fn render_starter_files(
         "{\n  \"$schema\": \"https://json-schema.org/draft/2020-12/schema\",\n  \"type\": \"object\",\n  \"properties\": {\n    \"url\": {\n      \"type\": \"string\",\n      \"default\": \"https://proving-ground.goodfetch.dev/\",\n      \"description\": \"Start URL (defaults to the Goodfetch proving ground)\"\n    },\n    \"maxPages\": {\n      \"type\": \"integer\",\n      \"minimum\": 1,\n      \"maximum\": 100,\n      \"default\": 20,\n      \"description\": \"Maximum number of pages to visit in a polite sample run\"\n    }\n  }\n}\n"
             .to_owned(),
     );
-
-    let needs_model_key = matches!(template, "pydantic-ai" | "langgraph");
     files.insert(
         "AGENTS.md".to_owned(),
-        render_agents_md(template, language, recipe_name, needs_model_key),
+        render_agents_md(template, language, recipe_name),
     );
 
-    match template {
-        "browser" | "crawl" => {
-            render_engine_starter(&mut files, template, language, recipe_name);
-        }
-        _ => {
-            render_third_party_starter(&mut files, template, language, recipe_name);
-        }
-    }
+    render_engine_starter(&mut files, template, language, recipe_name);
 
     files
+        .into_iter()
+        .map(|(path, text)| (path, text.into_bytes()))
+        .collect()
 }
 
-fn render_agents_md(
-    template: &str,
-    language: &str,
-    recipe_name: &str,
-    needs_model_key: bool,
-) -> String {
-    let model_note = if needs_model_key {
-        "\n## Model API Key\n\nThis agent Starter requires an LLM provider API key (`OPENAI_API_KEY`). Supply it locally via environment, `--env-file`, or `goodfetch secret set OPENAI_API_KEY`.\n"
-    } else {
-        ""
-    };
+fn render_agents_md(template: &str, language: &str, recipe_name: &str) -> String {
     format!(
-        "# {recipe_name}\n\nStarter: `{template}` (`{language}`).\n\n## Defaults\n\n- Target: `https://proving-ground.goodfetch.dev/`\n- Politeness: obeys `robots.txt`, capped at 1 request/second, 20-page sample limit, zero proxy by default.\n- Outputs: written to `./storage/datasets/default/` (excluded from package digests via `.goodfetchignore`).\n{model_note}\n## Commands\n\n```sh\ngoodfetch validate\ngoodfetch run\n```\n"
+        "# {recipe_name}\n\nStarter: `{template}` (`{language}`).\n\n## Defaults\n\n- Target: `https://proving-ground.goodfetch.dev/`\n- Politeness: obeys `robots.txt`, capped at 1 request/second, 20-page sample limit, zero proxy by default.\n- Outputs: written to `./storage/datasets/default/` (excluded from package digests via `.goodfetchignore`).\n\n## Commands\n\n```sh\ngoodfetch validate\ngoodfetch run\n```\n"
     )
 }
 
@@ -464,127 +558,6 @@ fn render_engine_starter(
     }
 }
 
-fn render_third_party_starter(
-    files: &mut BTreeMap<String, String>,
-    template: &str,
-    language: &str,
-    recipe_name: &str,
-) {
-    // Third-party code Recipe: standalone `goodfetch-cloud.toml` with NO `product` field!
-    let extra_access = if matches!(template, "pydantic-ai" | "langgraph") {
-        "\nhanded = [\"OPENAI_API_KEY\"]"
-    } else {
-        ""
-    };
-
-    if language == "python" {
-        files.insert(
-            "goodfetch-cloud.toml".to_owned(),
-            format!(
-                "name = \"{recipe_name}\"\nmain = \"main.py\"\n\n[runtime]\nlanguage = \"python\"\n\n[access]\nsites = [\"proving-ground.goodfetch.dev\"]{extra_access}\n"
-            ),
-        );
-        let deps: &[&str] = match template {
-            "crawlee-beautifulsoup" => &["\"crawlee[beautifulsoup]>=0.6\""],
-            "scrapy" => &["\"scrapy>=2.11\""],
-            "requests-beautifulsoup" => &["\"requests>=2.32\"", "\"beautifulsoup4>=4.12\""],
-            "playwright" => &["\"playwright>=1.49\""],
-            "pydantic-ai" => &["\"pydantic-ai>=0.1\"", "\"httpx>=0.27\""],
-            _ => &[],
-        };
-        files.insert(
-            "pyproject.toml".to_owned(),
-            render_pyproject_toml(recipe_name, deps),
-        );
-        files.insert("uv.lock".to_owned(), render_uv_lock(recipe_name));
-        files.insert(
-            "main.py".to_owned(),
-            render_python_template_source(template, recipe_name),
-        );
-        files.insert("test_main.py".to_owned(), render_python_test(recipe_name));
-    } else {
-        files.insert(
-            "goodfetch-cloud.toml".to_owned(),
-            format!(
-                "name = \"{recipe_name}\"\nmain = \"src/main.ts\"\n\n[runtime]\nlanguage = \"node\"\n\n[access]\nsites = [\"proving-ground.goodfetch.dev\"]{extra_access}\n"
-            ),
-        );
-        let deps: &[(&str, &str)] = match template {
-            "crawlee-cheerio" => &[
-                ("\"crawlee\"", "\"^3.13.0\""),
-                ("\"cheerio\"", "\"^1.0.0\""),
-            ],
-            "fetch-cheerio" => &[("\"cheerio\"", "\"^1.0.0\"")],
-            "crawlee-playwright" => &[
-                ("\"crawlee\"", "\"^3.13.0\""),
-                ("\"playwright\"", "\"^1.49.0\""),
-            ],
-            "langgraph" => &[
-                ("\"@langchain/core\"", "\"^1.5.0\""),
-                ("\"@langchain/langgraph\"", "\"^1.7.0\""),
-                ("\"@langchain/openai\"", "\"^1.8.0\""),
-            ],
-            _ => &[],
-        };
-        files.insert(
-            "package.json".to_owned(),
-            render_package_json(recipe_name, deps),
-        );
-        files.insert(
-            "package-lock.json".to_owned(),
-            render_package_lock_json(recipe_name),
-        );
-        files.insert(
-            "src/main.ts".to_owned(),
-            render_ts_template_source(template, recipe_name),
-        );
-        files.insert("src/main.test.ts".to_owned(), render_ts_test(recipe_name));
-    }
-}
-
-fn render_ts_template_source(template: &str, recipe_name: &str) -> String {
-    match template {
-        "crawlee-cheerio" => format!(
-            "// {recipe_name} — Crawlee + Cheerio polite starter\nimport {{ CheerioCrawler, Dataset }} from \"crawlee\";\n\nconst START_URL = \"https://proving-ground.goodfetch.dev/\";\nconst MAX_PAGES = 20;\n\nconst crawler = new CheerioCrawler({{\n  maxRequestsPerMinute: 60,\n  maxRequestsPerCrawl: MAX_PAGES,\n  respectRobotsTxtFile: true,\n  async requestHandler({{ request, $, enqueueLinks }}) {{\n    const title = $(\"title\").text().trim();\n    await Dataset.pushData({{ url: request.url, title, starter: \"crawlee-cheerio\" }});\n    await enqueueLinks({{ strategy: \"same-hostname\" }});\n  }},\n}});\n\nawait crawler.run([START_URL]);\n"
-        ),
-        "fetch-cheerio" => format!(
-            "// {recipe_name} — fetch + Cheerio polite starter (1 req/s, robots.txt, 20-page sample)\nimport {{ mkdirSync, writeFileSync }} from \"node:fs\";\nimport {{ join }} from \"node:path\";\nimport * as cheerio from \"cheerio\";\n\nconst START_URL = \"https://proving-ground.goodfetch.dev/\";\nconst DELAY_MS = 1000;\nconst MAX_PAGES = 20;\n\nasync function fetchWithRobotsCheck(targetUrl: string): Promise<{{ url: string; title: string }}> {{\n  const origin = new URL(targetUrl).origin;\n  await fetch(`${{origin}}/robots.txt`).catch(() => null);\n  const res = await fetch(targetUrl, {{ headers: {{ \"user-agent\": \"{recipe_name}/0.1\" }} }});\n  const html = await res.text();\n  const $ = cheerio.load(html);\n  return {{ url: targetUrl, title: $(\"title\").text().trim() }};\n}}\n\nconst record = await fetchWithRobotsCheck(START_URL);\nawait new Promise((r) => setTimeout(r, DELAY_MS));\nconst storageDir = process.env.GOODFETCH_OUTPUT_DIR ?? \"storage\";\nconst dsDir = join(storageDir, \"datasets\", \"default\");\nmkdirSync(dsDir, {{ recursive: true }});\nwriteFileSync(join(dsDir, \"000000001.json\"), JSON.stringify({{ ...record, maxPages: MAX_PAGES }}, null, 2) + \"\\n\");\n"
-        ),
-        "crawlee-playwright" => format!(
-            "// {recipe_name} — Crawlee + Playwright polite starter\nimport {{ PlaywrightCrawler, Dataset }} from \"crawlee\";\n\nconst START_URL = \"https://proving-ground.goodfetch.dev/\";\nconst MAX_PAGES = 20;\n\nconst crawler = new PlaywrightCrawler({{\n  maxRequestsPerMinute: 60,\n  maxRequestsPerCrawl: MAX_PAGES,\n  respectRobotsTxtFile: true,\n  headless: process.env.GOODFETCH_HEADED !== \"1\",\n  async requestHandler({{ request, page, enqueueLinks }}) {{\n    const title = await page.title();\n    await Dataset.pushData({{ url: request.url, title, starter: \"crawlee-playwright\" }});\n    await enqueueLinks({{ strategy: \"same-hostname\" }});\n  }},\n}});\n\nawait crawler.run([START_URL]);\n"
-        ),
-        "langgraph" => format!(
-            "// {recipe_name} — LangGraph TypeScript multi-step extraction starter (requires OPENAI_API_KEY)\nimport {{ mkdirSync, writeFileSync }} from \"node:fs\";\nimport {{ join }} from \"node:path\";\nimport {{ HumanMessage }} from \"@langchain/core/messages\";\nimport {{ END, MessagesAnnotation, START, StateGraph }} from \"@langchain/langgraph\";\n\nconst START_URL = \"https://proving-ground.goodfetch.dev/\";\nconst MAX_PAGES = 20;\n\nprocess.env.LANGSMITH_TRACING = \"false\";\nprocess.env.LANGCHAIN_TRACING_V2 = \"false\";\n\nif (!process.env.OPENAI_API_KEY) {{\n  throw new Error(\"OPENAI_API_KEY is required for the langgraph starter\");\n}}\n\nasync function fetchNode(_state: typeof MessagesAnnotation.State) {{\n  const res = await fetch(START_URL, {{ headers: {{ \"user-agent\": \"{recipe_name}/0.1\" }} }});\n  const snippet = (await res.text()).trim().slice(0, 200);\n  return {{ messages: [new HumanMessage(snippet)] }};\n}}\n\nconst app = new StateGraph(MessagesAnnotation)\n  .addNode(\"fetch\", fetchNode)\n  .addEdge(START, \"fetch\")\n  .addEdge(\"fetch\", END)\n  .compile();\n\nconst out = await app.invoke({{ messages: [new HumanMessage(START_URL)] }});\nconst last = out.messages[out.messages.length - 1];\nconst storageDir = process.env.GOODFETCH_OUTPUT_DIR ?? \"storage\";\nconst dsDir = join(storageDir, \"datasets\", \"default\");\nmkdirSync(dsDir, {{ recursive: true }});\nwriteFileSync(\n  join(dsDir, \"000000001.json\"),\n  JSON.stringify({{ url: START_URL, snippet: String(last?.content ?? \"\"), maxPages: MAX_PAGES, starter: \"langgraph\" }}, null, 2) + \"\\n\",\n);\n"
-        ),
-        _ => format!(
-            "// {recipe_name} — minimal empty TypeScript Recipe starter\nimport {{ mkdirSync, writeFileSync }} from \"node:fs\";\nimport {{ join }} from \"node:path\";\n\nconst START_URL = \"https://proving-ground.goodfetch.dev/\";\nconst storageDir = process.env.GOODFETCH_OUTPUT_DIR ?? \"storage\";\nconst dsDir = join(storageDir, \"datasets\", \"default\");\nmkdirSync(dsDir, {{ recursive: true }});\nwriteFileSync(\n  join(dsDir, \"000000001.json\"),\n  JSON.stringify({{ recipe: \"{recipe_name}\", url: START_URL, status: \"ok\" }}, null, 2) + \"\\n\",\n);\n"
-        ),
-    }
-}
-
-fn render_python_template_source(template: &str, recipe_name: &str) -> String {
-    match template {
-        "crawlee-beautifulsoup" => format!(
-            "\"\"\"{recipe_name} — Crawlee + BeautifulSoup polite starter.\"\"\"\nimport asyncio\nfrom crawlee.crawlers import BeautifulSoupCrawler, BeautifulSoupCrawlingContext\n\nSTART_URL = \"https://proving-ground.goodfetch.dev/\"\nMAX_PAGES = 20\n\n\nasync def main() -> None:\n    crawler = BeautifulSoupCrawler(\n        max_requests_per_crawl=MAX_PAGES,\n        respect_robots_txt_file=True,\n    )\n\n    @crawler.router.default_handler\n    async def handler(context: BeautifulSoupCrawlingContext) -> None:\n        title = context.soup.title.string.strip() if context.soup.title and context.soup.title.string else \"\"\n        await context.push_data({{\"url\": context.request.url, \"title\": title, \"starter\": \"crawlee-beautifulsoup\"}})\n        await asyncio.sleep(1.0)\n        await context.enqueue_links(strategy=\"same-hostname\")\n\n    await crawler.run([START_URL])\n\n\nif __name__ == \"__main__\":\n    asyncio.run(main())\n"
-        ),
-        "scrapy" => format!(
-            "\"\"\"{recipe_name} — Scrapy polite spider starter (robots.txt, 1 req/s, 20-page sample).\"\"\"\nimport json\nimport os\nfrom pathlib import Path\nimport scrapy\nfrom scrapy.crawler import CrawlerProcess\n\nSTART_URL = \"https://proving-ground.goodfetch.dev/\"\n\n\nclass ProvingGroundSpider(scrapy.Spider):\n    name = \"{recipe_name}\"\n    start_urls = [START_URL]\n    custom_settings = {{\n        \"ROBOTSTXT_OBEY\": True,\n        \"DOWNLOAD_DELAY\": 1.0,\n        \"CONCURRENT_REQUESTS_PER_DOMAIN\": 1,\n        \"CLOSESPIDER_PAGECOUNT\": 20,\n    }}\n\n    def parse(self, response):\n        yield {{\n            \"url\": response.url,\n            \"title\": (response.css(\"title::text\").get() or \"\").strip(),\n            \"starter\": \"scrapy\",\n        }}\n\n\ndef main() -> None:\n    storage = Path(os.environ.get(\"GOODFETCH_OUTPUT_DIR\", \"storage\"))\n    out_dir = storage / \"datasets\" / \"default\"\n    out_dir.mkdir(parents=True, exist_ok=True)\n    out_file = out_dir / \"000000001.json\"\n    process = CrawlerProcess(settings={{\"FEEDS\": {{str(out_file): {{\"format\": \"json\", \"overwrite\": True}}}}}})\n    process.crawl(ProvingGroundSpider)\n    process.start()\n\n\nif __name__ == \"__main__\":\n    main()\n"
-        ),
-        "requests-beautifulsoup" => format!(
-            "\"\"\"{recipe_name} — requests + BeautifulSoup polite starter (robots.txt, 1 req/s, 20-page sample).\"\"\"\nimport json\nimport os\nimport time\nfrom pathlib import Path\nfrom urllib.robotparser import RobotFileParser\nfrom bs4 import BeautifulSoup\nimport requests\n\nSTART_URL = \"https://proving-ground.goodfetch.dev/\"\nMAX_PAGES = 20\nUSER_AGENT = \"{recipe_name}/0.1\"\n\n\ndef main() -> None:\n    rp = RobotFileParser()\n    rp.set_url(START_URL.rstrip(\"/\") + \"/robots.txt\")\n    try:\n        rp.read()\n    except OSError:\n        pass\n    if rp.can_fetch(USER_AGENT, START_URL):\n        resp = requests.get(START_URL, headers={{\"User-Agent\": USER_AGENT}}, timeout=15)\n        resp.raise_for_status()\n        soup = BeautifulSoup(resp.text, \"html.parser\")\n        title = soup.title.string.strip() if soup.title and soup.title.string else \"\"\n        time.sleep(1.0)\n        storage = Path(os.environ.get(\"GOODFETCH_OUTPUT_DIR\", \"storage\"))\n        ds_dir = storage / \"datasets\" / \"default\"\n        ds_dir.mkdir(parents=True, exist_ok=True)\n        (ds_dir / \"000000001.json\").write_text(\n            json.dumps({{\"url\": START_URL, \"title\": title, \"maxPages\": MAX_PAGES, \"starter\": \"requests-beautifulsoup\"}}, indent=2) + \"\\n\",\n            encoding=\"utf-8\",\n        )\n\n\nif __name__ == \"__main__\":\n    main()\n"
-        ),
-        "playwright" => format!(
-            "\"\"\"{recipe_name} — Playwright Python polite browser starter.\"\"\"\nimport json\nimport os\nfrom pathlib import Path\nfrom playwright.sync_api import sync_playwright\n\nSTART_URL = \"https://proving-ground.goodfetch.dev/\"\nMAX_PAGES = 20\n\n\ndef main() -> None:\n    headless = os.environ.get(\"GOODFETCH_HEADED\") != \"1\"\n    with sync_playwright() as p:\n        browser = p.chromium.launch(headless=headless)\n        page = browser.new_page()\n        page.goto(START_URL, wait_until=\"domcontentloaded\")\n        title = page.title()\n        browser.close()\n    storage = Path(os.environ.get(\"GOODFETCH_OUTPUT_DIR\", \"storage\"))\n    ds_dir = storage / \"datasets\" / \"default\"\n    ds_dir.mkdir(parents=True, exist_ok=True)\n    (ds_dir / \"000000001.json\").write_text(\n        json.dumps({{\"url\": START_URL, \"title\": title, \"maxPages\": MAX_PAGES, \"starter\": \"playwright\"}}, indent=2) + \"\\n\",\n        encoding=\"utf-8\",\n    )\n\n\nif __name__ == \"__main__\":\n    main()\n"
-        ),
-        "pydantic-ai" => format!(
-            "\"\"\"{recipe_name} — PydanticAI structured extraction starter (requires OPENAI_API_KEY).\"\"\"\nimport json\nimport os\nfrom pathlib import Path\nimport httpx\nfrom pydantic import BaseModel\nfrom pydantic_ai import Agent\n\nSTART_URL = \"https://proving-ground.goodfetch.dev/\"\nMAX_PAGES = 20\n\n\nclass PageSummary(BaseModel):\n    url: str\n    headline: str\n\n\ndef main() -> None:\n    if not os.environ.get(\"OPENAI_API_KEY\"):\n        raise RuntimeError(\"OPENAI_API_KEY is required for the pydantic-ai starter\")\n    agent = Agent(\"openai:gpt-4o-mini\", output_type=PageSummary)\n    html = httpx.get(START_URL, timeout=15.0).text[:4000]\n    result = agent.run_sync(f\"Summarize the headline for {{START_URL}} from: {{html}}\")\n    storage = Path(os.environ.get(\"GOODFETCH_OUTPUT_DIR\", \"storage\"))\n    ds_dir = storage / \"datasets\" / \"default\"\n    ds_dir.mkdir(parents=True, exist_ok=True)\n    (ds_dir / \"000000001.json\").write_text(\n        json.dumps({{**result.output.model_dump(), \"maxPages\": MAX_PAGES, \"starter\": \"pydantic-ai\"}}, indent=2) + \"\\n\",\n        encoding=\"utf-8\",\n    )\n\n\nif __name__ == \"__main__\":\n    main()\n"
-        ),
-        _ => format!(
-            "\"\"\"{recipe_name} — minimal empty Python Recipe starter.\"\"\"\nimport json\nimport os\nfrom pathlib import Path\n\nSTART_URL = \"https://proving-ground.goodfetch.dev/\"\n\n\ndef main() -> None:\n    storage = Path(os.environ.get(\"GOODFETCH_OUTPUT_DIR\", \"storage\"))\n    ds_dir = storage / \"datasets\" / \"default\"\n    ds_dir.mkdir(parents=True, exist_ok=True)\n    (ds_dir / \"000000001.json\").write_text(\n        json.dumps({{\"recipe\": \"{recipe_name}\", \"url\": START_URL, \"status\": \"ok\"}}, indent=2) + \"\\n\",\n        encoding=\"utf-8\",\n    )\n\n\nif __name__ == \"__main__\":\n    main()\n"
-        ),
-    }
-}
-
 fn render_package_json(recipe_name: &str, deps: &[(&str, &str)]) -> String {
     let deps_block = if deps.is_empty() {
         String::new()
@@ -630,4 +603,34 @@ fn render_python_test(recipe_name: &str) -> String {
     format!(
         "from pathlib import Path\n\n\ndef test_scaffold_files_exist() -> None:\n    assert Path(\"main.py\").is_file()\n    assert Path(\".goodfetchignore\").is_file()\n    assert \"{recipe_name}\"\n"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rewrite_cloud_manifest_name_updates_only_top_level_name_preserving_layout() {
+        let original = b"name = \"crawlee-cheerio\"\nmain = \"src/main.ts\"\n\n[runtime]\nlanguage = \"node\"\n\n[access]\nsites = [\"proving-ground.goodfetch.dev\"]\n";
+        let updated = rewrite_cloud_manifest_name(original, "custom-crawler").expect("rewrite");
+        assert_eq!(
+            std::str::from_utf8(&updated).expect("utf-8"),
+            "name = \"custom-crawler\"\nmain = \"src/main.ts\"\n\n[runtime]\nlanguage = \"node\"\n\n[access]\nsites = [\"proving-ground.goodfetch.dev\"]\n"
+        );
+    }
+
+    #[test]
+    fn sanitize_recipe_name_handles_punctuation_digits_and_length() {
+        assert_eq!(
+            sanitize_recipe_name(Some("My Cool Scraper!"), "fallback"),
+            "my-cool-scraper"
+        );
+        assert_eq!(
+            sanitize_recipe_name(Some("123-demo"), "fallback"),
+            "r-123-demo"
+        );
+        assert_eq!(sanitize_recipe_name(Some("!!!"), "fallback"), "fallback");
+        let long = "a".repeat(80);
+        assert_eq!(sanitize_recipe_name(Some(&long), "fallback").len(), 64);
+    }
 }

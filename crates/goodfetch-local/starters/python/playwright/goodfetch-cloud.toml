@@ -1,0 +1,31 @@
+name = "playwright"
+main = "main.py"
+
+[runtime]
+language = "python"
+
+[run]
+memory_mib = 1024
+
+[access]
+sites = ["proving-ground.goodfetch.dev"]
+
+[[inputs]]
+name = "start_url"
+label = "Start URL"
+description = "First page to crawl. Starts on Goodfetch's Proving ground."
+type = "url"
+required = false
+default = "https://proving-ground.goodfetch.dev/"
+examples = ["https://proving-ground.goodfetch.dev/"]
+
+[[inputs]]
+name = "max_pages"
+label = "Maximum pages"
+description = "Stops after this many pages. One request at a time keeps this cap exact."
+type = "integer"
+required = false
+default = 20
+minimum = 1
+maximum = 1000
+examples = [20]

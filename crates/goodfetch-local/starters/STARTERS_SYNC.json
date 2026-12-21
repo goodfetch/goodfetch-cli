@@ -1,0 +1,73 @@
+{
+  "schema_version": 1,
+  "source_commit": "990cd67e6ab9fe8a8c9508748aea5d8803b4386f",
+  "license": "MIT-0",
+  "starters": [
+    {
+      "language": "python",
+      "name": "crawlee-beautifulsoup",
+      "file_count": 9,
+      "digest": "sha256:558f577ccaac6fd7bf82cf4e6c315f25c79b7cd32f2a04583f295a1e9dc0dcd3"
+    },
+    {
+      "language": "python",
+      "name": "empty",
+      "file_count": 9,
+      "digest": "sha256:47f33f018f0f667d6191f0f987f6dcfb880322aeb262c83bfc519c839d954043"
+    },
+    {
+      "language": "python",
+      "name": "playwright",
+      "file_count": 10,
+      "digest": "sha256:d3381731fbffed28f25a7af5b59091f4882f9dce81282b93b4a9a58490abc4e9"
+    },
+    {
+      "language": "python",
+      "name": "pydantic-ai",
+      "file_count": 9,
+      "digest": "sha256:140d5ff440fb3278648f275a04e30ae48a1f1f9b9ad3185f2c61c89f03910c12"
+    },
+    {
+      "language": "python",
+      "name": "requests-beautifulsoup",
+      "file_count": 9,
+      "digest": "sha256:da22c0334a52289ac6e90d5831a8e8c483949e704c3fe5679070e20b1e372f4b"
+    },
+    {
+      "language": "python",
+      "name": "scrapy",
+      "file_count": 9,
+      "digest": "sha256:24ac92c367595cee9a8217350e8e97fa99924f54c7e46f77f5d86be8889ee9fa"
+    },
+    {
+      "language": "typescript",
+      "name": "crawlee-cheerio",
+      "file_count": 10,
+      "digest": "sha256:a5906176925ec807296a52a48d9f91c42b98a8d521edd434ef317a03feb43bb2"
+    },
+    {
+      "language": "typescript",
+      "name": "crawlee-playwright",
+      "file_count": 11,
+      "digest": "sha256:1d06fa36676d4e50b3f8b6eee0c21ec4476284698b01b22fed7b62cf8e60ad24"
+    },
+    {
+      "language": "typescript",
+      "name": "empty",
+      "file_count": 9,
+      "digest": "sha256:0cda31bed51e71424a92caa2b460fa8ed56e8a2fab7a69dbde17ca5e6fd0f30b"
+    },
+    {
+      "language": "typescript",
+      "name": "fetch-cheerio",
+      "file_count": 10,
+      "digest": "sha256:586c15434a22b66c579c982824b74e96d56c941aa35796d7c28addca373b0b33"
+    },
+    {
+      "language": "typescript",
+      "name": "langgraph",
+      "file_count": 10,
+      "digest": "sha256:583c0cfcc84a4fa2beee0c4d25cacfd71330d5c1735d19a3bdee0d014b767fab"
+    }
+  ]
+}
